@@ -1240,7 +1240,7 @@ class IVVISweeperImproved:
             'mag_rate': "0.1", 'mag_target': "0",
             'field_start': "0", 'field_end': "1", 'field_step': "0.1",
             'field_rate': "0.1",
-            'save_dir': "",
+            'save_dir': "", 'file_prefix': "",
         }
         for i in (1, 2):
             self.saved_params.update({
@@ -1535,6 +1535,10 @@ class IVVISweeperImproved:
         self.ent_dir.insert(0, self.saved_params['save_dir'])
         self.ent_dir.pack(side="left", padx=5, fill="x", expand=True)
         ttk.Button(row0, text="Browse...", command=self.browse_directory).pack(side="left", padx=5)
+        ttk.Label(row0, text="Prefix:").pack(side="left", padx=(10, 5))
+        self.ent_prefix = ttk.Entry(row0, width=10)
+        self.ent_prefix.insert(0, self.saved_params['file_prefix'])
+        self.ent_prefix.pack(side="left")
 
         row1 = ttk.Frame(ex)
         row1.pack(pady=4)
@@ -1721,7 +1725,8 @@ class IVVISweeperImproved:
                            lambda e: self.seq_delete_step())
         ttk.Label(sq, text="Each step overrides the current Sweep setup values "
                            "(missing keys = GUI values). Keys: name, type "
-                           "(sweep/wait), repeat, save_subdir, mode, sweep_type,\n"
+                           "(sweep/wait), repeat, save_subdir, prefix, mode, "
+                           "sweep_type,\n"
                            "bias {sp1,sp2,step,delay,compliance}, gates {g1/g2 "
                            "{start,end,step,compliance,nplc,target}}, field "
                            "{start,end,step,rate}, settle, loop_ramp_step (mV),\n"
@@ -2215,6 +2220,10 @@ class IVVISweeperImproved:
         subdir = str(ov.get('save_subdir', '')).strip()
         if subdir:  # per-step sub-folder inside the save directory
             save_dir = os.path.join(save_dir, subdir)
+        # optional file-name prefix (sequence override wins); characters
+        # Windows forbids in file names are dropped
+        prefix = re.sub(r'[<>:"/\\|?*]', '',
+                        str(ov.get('prefix', self.ent_prefix.get())).strip())
         if not save_dir:
             raise ValueError("Please select a save directory")
 
@@ -2347,10 +2356,12 @@ class IVVISweeperImproved:
                                    self.ent_delay, self.ent_compliance]):
             self.saved_params[key] = ent.get()
         self.saved_params['save_dir'] = self.ent_dir.get()
+        self.saved_params['file_prefix'] = prefix
 
         params = {
             'sp1': sp1, 'sp2': sp2, 'step': step, 'delay': delay,
-            'compliance': compliance, 'save_dir': save_dir, 'sweep_type': sweep_type,
+            'compliance': compliance, 'save_dir': save_dir, 'prefix': prefix,
+            'sweep_type': sweep_type,
             'mode': mode, 'points': points, 'settle': settle,
             'loop_ramp_step': ramp_step, 'loop_ramp_delay': ramp_delay,
             'doc_field': flag('doc_field', self.doc_field_var),
@@ -2588,6 +2599,7 @@ class IVVISweeperImproved:
                 'name': f'from GUI {time.strftime("%H:%M")}',
                 'type': 'sweep',
                 'mode': self.loop_mode_var.get(),
+                'prefix': self.ent_prefix.get().strip(),
                 'sweep_type': self.sweep_type_var.get(),
                 'bias': {'sp1': float(self.ent_sp1.get()),
                          'sp2': float(self.ent_sp2.get()),
@@ -2783,6 +2795,7 @@ Step keys (all optional unless noted)
   type            "sweep" or "wait"
   repeat          run this step N times (default 1; files auto-number)
   save_subdir     write this step's files into a sub-folder of Save Directory
+  prefix          text inserted into every file name (after IV_007 / VI_007)
   mode            none | gate1 | gate2 | dual | movement | field
   sweep_type      "iv" or "vi"
   bias            { sp1, sp2, step, delay, compliance }
@@ -3028,6 +3041,7 @@ slowly; ABORT stops the current sweep and the whole sequence.
         orow2.pack(fill="x", pady=(4, 0))
         frow(orow2, "Record gates (e.g. 1,2):", 'record_gates', width=6)
         frow(orow2, "Save subfolder:", 'save_subdir', width=14)
+        frow(orow2, "File prefix:", 'prefix', width=10)
 
         status = ttk.Label(dlg, text="", foreground=COLORS["abort"])
         status.pack(anchor="w", padx=10)
@@ -3098,6 +3112,9 @@ slowly; ABORT stops the current sweep and the whole sequence.
                 sub = entries[('save_subdir', None)].get().strip()
                 if sub:
                     new['save_subdir'] = sub
+                pfx = entries[('prefix', None)].get().strip()
+                if pfx:
+                    new['prefix'] = pfx
                 return new
             except ValueError:
                 status.config(text="All numeric fields must be numbers "
@@ -3517,11 +3534,12 @@ slowly; ABORT stops the current sweep and the whole sequence.
                 if temp_vals is not None:
                     # fourth temperature = probe temp: one tag for the file name
                     gate_str += f"_T_{temp_vals[3]:.2f}K"
+                pfx = f"_{p['prefix']}" if p.get('prefix') else ""
                 if sweep_type == "iv":
-                    name = f"IV_{num:03d}{gate_str}_Sp1_{p['sp1']}mV_Sp2_{p['sp2']}mV"
+                    name = f"IV_{num:03d}{pfx}{gate_str}_Sp1_{p['sp1']}mV_Sp2_{p['sp2']}mV"
                     header, x, y = "Voltage(V),Current(A),Time(s)", sourced, measured
                 else:
-                    name = f"VI_{num:03d}{gate_str}_Sp1_{p['sp1']}A_Sp2_{p['sp2']}A"
+                    name = f"VI_{num:03d}{pfx}{gate_str}_Sp1_{p['sp1']}A_Sp2_{p['sp2']}A"
                     header, x, y = "Current(A),Voltage(V),Time(s)", sourced, measured
 
                 # gate voltages recorded as extra columns so each row is self-describing

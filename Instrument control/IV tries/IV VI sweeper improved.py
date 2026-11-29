@@ -1,5 +1,6 @@
 import sys, os
 import re
+import json
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import pyvisa
@@ -30,6 +31,123 @@ GATE_KINDS = {
     "Yokogawa 7651": "yoko7651",
     "Yokogawa GS200": "gs200",
 }
+
+
+# ==================== WINDOW COLOR PALETTES ====================
+# Every color used by the window is defined HERE, in this one dictionary.
+# To re-theme the program: set ACTIVE_THEME below ("light" or "dark") and
+# restart the program (a running window does not live-update). Values are
+# hex strings "#rrggbb" or any Tk color name such as "grey", "orange",
+# "white".
+LIGHT_THEME = {
+    # --- window & panels ---
+    "background":        "#f4f7fb",  # window background
+    "surface":           "#ffffff",  # panel (LabelFrame) background
+    "border":            "#dce4ee",  # panel borders
+    "text":              "#253449",  # normal text
+    "muted_text":        "#718096",  # subtitle / hint text
+    "field":             "#ffffff",  # entry / combobox input fields
+    "accent":            "#1768a5",  # title, section titles, selected tab
+    "tab_inactive":      "#e2eaf3",  # unselected notebook tabs
+    "tab_inactive_text": "#44566d",  # text on unselected tabs
+    "button":            "#e7eef6",  # regular ttk buttons
+    "button_hover":      "#d4e4f3",  # ttk buttons under the mouse
+    "canvas":            "#fbf4f4",  # scrollable tab canvas
+
+    # --- actions ---
+    "run":               "#16845b",  # RUN SWEEP button
+    "run_hover":         "#106b49",  # RUN SWEEP pressed/hover
+    "abort":             "#ff000d",  # ABORT button
+    "abort_hover":       "#a7353b",  # ABORT pressed/hover
+    "action_text":       "#ffffff",  # text on RUN/ABORT buttons
+
+    # --- log console ---
+    "log_background":    "#14181f",
+    "log_text":          "#d8dee9",
+    "log_cursor":        "#26cca2",
+    "log_selection":     "#3a5a80",
+
+    # --- instrument status buttons ("Out:" / "Term:") ---
+    "status_neutral":    "#e0e0e0",  # not connected / "Term: ---"
+    "status_on":         "#90ee90",  # output ON
+    "status_off":        "#ffcccb",  # output OFF
+    "status_error":      "grey",     # status unknown (instrument error)
+    "status_rear":       "orange",   # bias "Term: REAR"
+}
+
+# Inverted (dark-gray) variant: the "negative" of the light palette, but on
+# a dark GRAY base (not black) for easier reading. The status chips keep
+# their light pastel colors — they are indicator badges drawn with black
+# text, so they stay readable on the dark background too.
+DARK_THEME = {
+    # --- window & panels ---
+    "background":        "#333842",
+    "surface":           "#3a4150",
+    "border":            "#4a5364",
+    "text":              "#e6e9ee",
+    "muted_text":        "#9aa5b5",
+    "field":             "#262b34",  # entry / combobox input fields
+    "accent":            "#4fa3e3",
+    "tab_inactive":      "#2e3440",
+    "tab_inactive_text": "#c0c9d6",
+    "button":            "#3f4756",
+    "button_hover":      "#282e3b",
+    "canvas":            "#2f343e",
+
+    # --- actions ---
+    "run":               "#2e9e6b",
+    "run_hover":         "#237d54",
+    "abort":             "#ff000d",
+    "abort_hover":       "#a7353b",
+    "action_text":       "#ffffff",
+
+    # --- log console ---
+    "log_background":    "#23272f",
+    "log_text":          "#d8dee9",
+    "log_cursor":        "#26cca2",
+    "log_selection":     "#3a5a80",
+
+    # --- instrument status buttons (light chips, same as light theme) ---
+    "status_neutral":    "#e0e0e0",
+    "status_on":         "#90ee90",
+    "status_off":        "#ffcccb",
+    "status_error":      "grey",
+    "status_rear":       "orange",
+}
+
+# Light/dark setting: stored in instrument_overrides.json ('theme' key) and
+# switched from the header button in the running program.
+def palette_for(theme):
+    return DARK_THEME if theme == "dark" else LIGHT_THEME
+
+
+def _theme_overrides_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "instrument_overrides.json")
+
+
+def load_theme_setting():
+    try:
+        with open(_theme_overrides_path(), "r", encoding="utf-8") as f:
+            t = json.load(f).get("theme", "light")
+        return t if t in ("light", "dark") else "light"
+    except Exception:
+        return "light"
+
+
+def save_theme_setting(theme):
+    data = {}
+    try:
+        with open(_theme_overrides_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    data["theme"] = theme
+    with open(_theme_overrides_path(), "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+COLORS = palette_for(load_theme_setting())
 
 
 def pick_v_range(level):
@@ -118,7 +236,12 @@ class GateChannel:
         self.addr_combo.pack(side="left", padx=(5, 0), fill="x", expand=True)
         ttk.Button(parent, text="Connect", command=self.connect, width=9).grid(
             row=row, column=2, padx=5)
-        self.btn_out = tk.Button(parent, text="Out: ---", bg="#e0e0e0", width=9,
+        # front/rear terminal control — only functional on a Keithley 2450
+        # gate (same as the bias row); inert on the Yokogawas / 2604B
+        self.btn_term = tk.Button(parent, text="Term: ---", bg=COLORS["status_neutral"],
+                                  width=10, command=self.toggle_terminals)
+        self.btn_term.grid(row=row, column=3, padx=5)
+        self.btn_out = tk.Button(parent, text="Out: ---", bg=COLORS["status_neutral"], width=9,
                                  command=self.toggle_output)
         self.btn_out.grid(row=row, column=4, padx=5)
         ttk.Button(parent, text="Reset", command=self.reset, width=7).grid(
@@ -170,7 +293,9 @@ class GateChannel:
         self.lbl_status = ttk.Label(box, text=f"Gate {self.index}: --- V",
                                     font=("Consolas", 9))
         self.lbl_status.pack(anchor="w", pady=(4, 0))
-        box.pack(side="left", fill="both", expand=True, padx=4)
+        # stacked full-width (Gate 1 above Gate 2) so both cards stay visible
+        # next to the docked log even on small screens
+        box.pack(fill="x", pady=2, padx=2)
 
     # ==================== CONNECTION ====================
 
@@ -273,6 +398,20 @@ class GateChannel:
         except Exception as e:
             self.app.log(f"Gate {self.index} output error: {e}")
 
+    def toggle_terminals(self):
+        """Swap front/rear terminals (Keithley 2450 gates only, like bias)."""
+        if not self.inst or self.kind != "keithley":
+            return
+        try:
+            if "FRON" in self.inst.check_terminals():
+                self.inst.use_rear_terminals()
+            else:
+                self.inst.use_front_terminals()
+            time.sleep(0.2)
+            self.update_status()
+        except Exception as e:
+            self.app.log(f"Gate {self.index} terminal error: {e}")
+
     def reset(self):
         if not self.inst:
             return
@@ -294,15 +433,27 @@ class GateChannel:
 
     def update_status(self):
         if not self.inst:
-            self.btn_out.config(text="Out: ---", bg="#e0e0e0")
+            self.btn_out.config(text="Out: ---", bg=COLORS["status_neutral"])
+            self.btn_term.config(text="Term: ---", bg=COLORS["status_neutral"])
             self.lbl_status.config(text=f"Gate {self.index}: --- V")
             return
+        if self.kind == "keithley":
+            try:
+                term = self.inst.check_terminals()
+                self.btn_term.config(
+                    text="Term: FRONT" if "FRON" in term else "Term: REAR",
+                    bg=COLORS["status_on"] if "FRON" in term
+                    else COLORS["status_rear"])
+            except Exception:
+                self.btn_term.config(text="Term: ???", bg=COLORS["status_error"])
+        else:  # Yokogawas / 2604B channel: no selectable terminals
+            self.btn_term.config(text="Term: ---", bg=COLORS["status_neutral"])
         try:
             on = self.output_on()
             self.btn_out.config(text="Out: ON" if on else "Out: OFF",
-                                bg="#90ee90" if on else "#ffcccb")
+                                bg=COLORS["status_on"] if on else COLORS["status_off"])
         except Exception:
-            self.btn_out.config(text="Out: ???", bg="grey")
+            self.btn_out.config(text="Out: ???", bg=COLORS["status_error"])
 
     def apply_ui_kind(self):
         """NPLC only applies to the Keithley 2450 gate; SMU selector only to 2604B."""
@@ -356,6 +507,33 @@ class GateChannel:
         except Exception:
             return None
 
+    def measure_voltage(self):
+        """TRUE output-voltage measurement where the instrument can measure.
+
+        Keithley 2450: ':MEAS:VOLT?' — measures the actual voltage at the
+        terminals (catches compliance limiting, which the source register
+        hides). Keithley 2604B channel: measure__voltage() (already a real
+        measurement). The Yokogawa 7651 / GS200 are pure sources with no
+        voltmeter function — falls back to the source setpoint readback.
+        Returns None on failure.
+        """
+        try:
+            if self.kind == "keithley":
+                v = float(self.inst.ask(":MEAS:VOLT?"))
+                # :MEAS:VOLT? reconfigures the sense function to VOLT (and
+                # with it the front-panel measurement display). Restore
+                # current measurement so the gate stays V-source/I-monitor.
+                try:
+                    self.inst.write(":SENS:FUNC 'CURR'")
+                except Exception:
+                    pass
+                return v
+            if self.kind == "k2604b":
+                return float(self.inst.measure__voltage())
+        except Exception:
+            pass
+        return self.read_level()
+
     def configure_source(self, compliance, nplc, max_abs_v=None):
         """Configure this gate instrument as a voltage source."""
         if max_abs_v is None:
@@ -373,20 +551,62 @@ class GateChannel:
                         pass
             max_abs_v = max(cands) if cands else 1.0
 
+        # The range must cover the LIVE level too — never only the target:
+        # switching a Yokogawa to a range smaller than the current output
+        # clamps/rescales the output immediately (ramp-to-0 picked a 10 mV
+        # range while sitting at 1 V -> instant destructive jump). With this
+        # the range only ever GROWS while the output is on, and shrinks at
+        # the next configure once the level is low enough.
+        try:
+            live = abs(float(self.read_level()))
+        except Exception:
+            live = 0.0
+        if live > max_abs_v:
+            max_abs_v = live
+
         if self.kind == "keithley":
-            self.inst.configure_voltage_source(nplc=nplc, current=1e-6,
+            # measurement range must cover the compliance, otherwise the
+            # fixed 1 uA range overflows and currents read as garbage
+            self.inst.configure_voltage_source(nplc=nplc,
+                                               current=max(compliance, 1e-6),
                                                compliance_current=compliance)
         elif self.kind == "k2604b":
-            self.inst.configure_voltage_source(voltage=0,
+            # keep the LIVE level when the output is on — writing levelv=0
+            # here would instantly jump a biased device to 0 V (the ramp
+            # below then has to start from 0). Zero only when output off.
+            level = 0.0
+            if self.output_on():
+                lvl = self.read_level()
+                level = lvl if lvl is not None else 0.0
+            self.inst.configure_voltage_source(voltage=level,
                                                current_limit=compliance)
         elif self.kind == "yoko7651":
             self.inst.apply_voltage(max_voltage=pick_v_range(max_abs_v),
                                     compliance_current=compliance)
         else:  # gs200
-            self.inst.source_mode = "voltage"
-            self.inst.source_range = pick_v_range(max_abs_v)
-            self.inst.current_limit = compliance
-            self.inst.source_level = 0
+            # SAFETY: the level is NEVER forced to 0 here — that was an
+            # instantaneous, dangerous jump for a biased device. The GS200
+            # itself allows range changes with the output ON (refuses only
+            # when the live level exceeds the new range) and only the
+            # voltage/current FUNCTION needs the output off — so try the
+            # range/compliance, and fall back gracefully when it refuses.
+            on = False
+            try:
+                on = self.output_on()
+            except Exception:
+                pass
+            if on:
+                try:
+                    self.inst.current_limit = compliance
+                    self.inst.source_range = pick_v_range(max_abs_v)
+                except Exception as e:
+                    self.app.log(f"Gate {self.index}: GS200 range/compliance "
+                                 f"not changed (output ON): {e}")
+            else:
+                self.inst.source_mode = "voltage"
+                self.inst.source_range = pick_v_range(max_abs_v)
+                self.inst.current_limit = compliance
+                self.inst.source_level = 0
         self.app.log(f"Gate {self.index} source configured (compliance={compliance} A"
                      + (f", NPLC={nplc}" if self.kind == "keithley" else "") + ")")
 
@@ -537,12 +757,20 @@ class GateChannel:
 
 class IVVISweeperImproved:
     def __init__(self, root):
+        global COLORS
+        self.theme = load_theme_setting()
+        COLORS = palette_for(self.theme)
         self.root = root
-        self.root.title("IV/VI Sweeper - Bias (Keithley 2450) + 2 Independent Gates")
+        self.root.title("IV/VI Sweeper - Bias (Keithley 2450) "
+                        "+ 2 Independent Gates")
 
         self.bias_inst = None
         self.gates = [GateChannel(1, self), GateChannel(2, self)]
         self.stop_event = threading.Event()
+        # sequence runner state (JSON step list loaded in the Sequence tab)
+        self._sequence_steps = []
+        self._sequence_path = ""
+        self._seq_abort = False
 
         self.saved_params = {
             # IV sweep (voltage source)
@@ -559,7 +787,7 @@ class IVVISweeperImproved:
             # Gate loop ranges
             'g1_start': "-5", 'g1_end': "5", 'g1_loop_step': "1",
             'g2_start': "-5", 'g2_end': "5", 'g2_loop_step': "1",
-            'save_dir': "",
+            'save_dir': "", 'file_prefix': "",
         }
         for i in (1, 2):
             self.saved_params.update({
@@ -567,32 +795,66 @@ class IVVISweeperImproved:
                 f'g{i}_target': "0", f'g{i}_step': "10", f'g{i}_delay': "0.05",
             })
 
+        self._tab_canvases = []  # tk canvases need manual recolor on theme switch
         self._build_ui()
         self.refresh_instruments()
 
     # ============================ UI ============================
 
     def _build_ui(self):
-        self.main_frame = ttk.Frame(self.root, padding=10)
+        self._setup_style()
+        self.main_frame = ttk.Frame(self.root, padding=8)
         self.main_frame.pack(fill="both", expand=True)
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(0, weight=1)
 
+        # title bar
+        header = ttk.Frame(self.main_frame)
+        header.pack(fill="x", pady=(0, 8))
+        self.lbl_title = ttk.Label(header, text="IV/VI Sweeper",
+                                   font=("Segoe UI", 15, "bold"),
+                                   foreground=COLORS["accent"])
+        self.lbl_title.pack(side="left")
+        self.lbl_subtitle = ttk.Label(header,
+                                      text="Bias (Keithley 2450)  •  2 Gates  •  "
+                                           "Sequences",
+                                      font=("Segoe UI", 9),
+                                      foreground=COLORS["muted_text"])
+        self.lbl_subtitle.pack(side="left", padx=12)
+        # light/dark switch: saved to instrument_overrides.json and applied
+        # LIVE (see apply_theme / toggle_theme) — no window restart
+        self.btn_theme = ttk.Button(
+            header, text=f"Theme: {self.theme.capitalize()}",
+            command=self.toggle_theme, width=12)
+        self.btn_theme.pack(side="right")
+        ttk.Button(header, text="Help", width=7,
+                   command=self.show_user_guide).pack(side="right", padx=6)
+
+        # Left: compact tabs (connection, sweep setup). Right: the
+        # activity log, docked so it is ALWAYS visible while switching tabs.
+        # PanedWindow: the divider between the two is user-adjustable.
+        body = ttk.PanedWindow(self.main_frame, orient="horizontal")
+        body.pack(fill="both", expand=True, pady=(0, 5))
+        self.tabs = ttk.Notebook(body)
+        body.add(self.tabs, weight=1)
+        instruments = self._scrollable_tab("Instruments")
+        sweep_setup = self._scrollable_tab("Sweep setup")
+
         # === 1. CONNECTION ===
-        conn = ttk.LabelFrame(self.main_frame, text="1. Instrument Connection", padding=10)
+        conn = ttk.LabelFrame(instruments, text="Instrument connections", padding=7)
         conn.pack(fill="x", pady=5)
-        for c in range(6):
-            conn.columnconfigure(c, weight=1)
+        conn.columnconfigure(1, weight=1)
+        conn.columnconfigure(3, weight=0)
 
         # Bias row (always Keithley 2450)
         ttk.Label(conn, text="Bias (Keithley 2450):").grid(row=0, column=0, padx=5, pady=2, sticky="e")
-        self.bias_combo = ttk.Combobox(conn, width=32)
+        self.bias_combo = ttk.Combobox(conn, width=24)
         self.bias_combo.grid(row=0, column=1, padx=5, pady=2, sticky="ew")
         ttk.Button(conn, text="Connect", command=self.connect_bias, width=9).grid(row=0, column=2, padx=5)
-        self.btn_bias_term = tk.Button(conn, text="Term: ---", bg="#e0e0e0", width=10,
+        self.btn_bias_term = tk.Button(conn, text="Term: ---", bg=COLORS["status_neutral"], width=10,
                                        command=self.toggle_bias_terminals)
         self.btn_bias_term.grid(row=0, column=3, padx=5)
-        self.btn_bias_out = tk.Button(conn, text="Out: ---", bg="#e0e0e0", width=9,
+        self.btn_bias_out = tk.Button(conn, text="Out: ---", bg=COLORS["status_neutral"], width=9,
                                       command=self.toggle_bias_output)
         self.btn_bias_out.grid(row=0, column=4, padx=5)
         ttk.Button(conn, text="Reset", command=self.reset_bias, width=7).grid(row=0, column=5, padx=5)
@@ -606,33 +868,30 @@ class IVVISweeperImproved:
         ttk.Button(btns, text="Scan Instruments", command=self.refresh_instruments).pack(side="left", padx=10)
         ttk.Button(btns, text="Refresh Status", command=self.refresh_all_status).pack(side="left", padx=10)
 
-        # === 2. GATE SOURCES CONFIG + RAMP (Gate 1 | Gate 2) ===
-        gates = ttk.LabelFrame(self.main_frame,
-                               text="2. Gate Voltage Sources & Ramping (independent)",
-                               padding=5)
+        # === 2. GATE SOURCES (Gate 1 | Gate 2, stacked full-width) ===
+        gates = ttk.LabelFrame(instruments,
+                               text="Gate voltage sources & ramping", padding=6)
         gates.pack(fill="x", pady=5)
         holder = ttk.Frame(gates)
         holder.pack(fill="x")
-        holder.columnconfigure(0, weight=1)
-        holder.columnconfigure(1, weight=1)
         self.gates[0].build_config_panel(holder)
         self.gates[1].build_config_panel(holder)
 
         # === 3. MEASUREMENT TYPE ===
-        typ = ttk.LabelFrame(self.main_frame, text="3. Measurement Type", padding=10)
+        typ = ttk.LabelFrame(sweep_setup, text="Measurement mode", padding=7)
         typ.pack(fill="x", pady=5)
         self.sweep_type_var = tk.StringVar(value="iv")
         inner = ttk.Frame(typ)
         inner.pack()
         ttk.Radiobutton(inner, text="IV Sweep (Source Voltage, Measure Current)",
                         variable=self.sweep_type_var, value="iv",
-                        command=self._update_ui_labels).pack(side="left", padx=20)
+                        command=self._update_ui_labels).pack(anchor="w")
         ttk.Radiobutton(inner, text="VI Sweep (Source Current, Measure Voltage)",
                         variable=self.sweep_type_var, value="vi",
-                        command=self._update_ui_labels).pack(side="left", padx=20)
+                        command=self._update_ui_labels).pack(anchor="w")
 
         # === 4. BIAS SWEEP CONFIG ===
-        cfgf = ttk.LabelFrame(self.main_frame, text="4. Bias Sweep Configuration", padding=10)
+        cfgf = ttk.LabelFrame(sweep_setup, text="Bias sweep", padding=7)
         cfgf.pack(fill="x", pady=5)
         for c in range(8):
             cfgf.columnconfigure(c, weight=1)
@@ -670,19 +929,21 @@ class IVVISweeperImproved:
         self.ent_bias_nplc.grid(row=2, column=4, padx=5, sticky="ew")
 
         # === 5. GATE LOOP CONFIG ===
-        loop = ttk.LabelFrame(self.main_frame, text="5. Gate Loop Configuration", padding=10)
+        loop = ttk.LabelFrame(sweep_setup, text="Gate sweep / mapping", padding=7)
         loop.pack(fill="x", pady=5)
 
         self.loop_mode_var = tk.StringVar(value="none")
         mf = ttk.Frame(loop)
         mf.pack(fill="x")
-        for val, txt in (("none", "None (bias sweep only)"),
+        for i, (val, txt) in enumerate((("none", "Bias only"),
                          ("gate1", "Gate 1 loop"),
                          ("gate2", "Gate 2 loop"),
-                         ("dual", "Dual gate loop (2D map)"),
-                         ("movement", "Dual gate movement loop")):
+                         ("dual", "Dual gate 2D map"),
+                         ("movement", "Dual gate movement"))):
             ttk.Radiobutton(mf, text=txt, variable=self.loop_mode_var, value=val,
-                            command=self._toggle_loop_entries).pack(side="left", padx=8)
+                            command=self._toggle_loop_entries).grid(
+                                row=i // 2, column=i % 2, sticky="w",
+                                padx=(2, 24), pady=2)
 
         rf = ttk.Frame(loop)
         rf.pack(fill="x", pady=(6, 0))
@@ -692,15 +953,15 @@ class IVVISweeperImproved:
         of.pack(fill="x", pady=(2, 0))
         ttk.Label(of, text="Dual 2D nesting order:").pack(side="left")
         self.dual_outer_var = tk.StringVar(value="1")
-        self.rb_dual_outer1 = ttk.Radiobutton(of, text="Gate 1 outer / Gate 2 inner",
+        self.rb_dual_outer1 = ttk.Radiobutton(of, text="G1 outer / G2 inner",
                                               variable=self.dual_outer_var, value="1")
         self.rb_dual_outer1.pack(side="left", padx=8)
-        self.rb_dual_outer2 = ttk.Radiobutton(of, text="Gate 2 outer / Gate 1 inner",
+        self.rb_dual_outer2 = ttk.Radiobutton(of, text="G2 outer / G1 inner",
                                               variable=self.dual_outer_var, value="2")
         self.rb_dual_outer2.pack(side="left", padx=8)
 
         g1f = ttk.Frame(rf)
-        g1f.pack(side="left", padx=(0, 30))
+        g1f.pack(anchor="w", pady=2)
         ttk.Label(g1f, text="Gate 1:").pack(side="left")
         ttk.Label(g1f, text="Start (V):").pack(side="left", padx=(8, 0))
         self.ent_g1_start = ttk.Entry(g1f, width=8)
@@ -716,7 +977,7 @@ class IVVISweeperImproved:
         self.ent_g1_loop_step.pack(side="left", padx=2)
 
         g2f = ttk.Frame(rf)
-        g2f.pack(side="left")
+        g2f.pack(anchor="w", pady=2)
         ttk.Label(g2f, text="Gate 2:").pack(side="left")
         ttk.Label(g2f, text="Start (V):").pack(side="left", padx=(8, 0))
         self.ent_g2_start = ttk.Entry(g2f, width=8)
@@ -747,28 +1008,57 @@ class IVVISweeperImproved:
         self.ent_loop_ramp_delay.insert(0, self.saved_params['loop_ramp_delay'])
         self.ent_loop_ramp_delay.pack(side="left", padx=3)
         # common point count for the dual gate movement loop (disabled otherwise)
-        ttk.Label(sf, text="Points:").pack(side="left", padx=(20, 0))
-        self.ent_loop_points = ttk.Entry(sf, width=6)
+        # — own row so the writing is not cut next to the docked log
+        sf2 = ttk.Frame(loop)
+        sf2.pack(fill="x", pady=(2, 0))
+        ttk.Label(sf2, text="Points:").pack(side="left")
+        self.ent_loop_points = ttk.Entry(sf2, width=6)
         self.ent_loop_points.insert(0, self.saved_params['loop_points'])
         self.ent_loop_points.pack(side="left", padx=3)
-        self.lbl_loop_points = ttk.Label(sf, text="1 bias sweep",
+        self.lbl_loop_points = ttk.Label(sf2, text="1 bias sweep",
                                          font=("Arial", 9, "bold"))
         self.lbl_loop_points.pack(side="left", padx=25)
 
-        # single-sweep option: apply each gate's manual target before the sweep
+        # plain-sweep (bias-only) options: the sweep NEVER drives the gates —
+        # gate voltages are set manually in section 2 (Ramp Gate). These
+        # checkboxes only select which gate voltages are DOCUMENTED in the
+        # file (one true voltage measurement per sweep, if connected).
         af = ttk.Frame(loop)
         af.pack(fill="x", pady=(6, 0))
-        ttk.Label(af, text="Single sweep:").pack(side="left")
-        self.apply_g1_var = tk.BooleanVar(value=False)
-        self.chk_apply_g1 = ttk.Checkbutton(
-            af, text="Apply Gate 1 target (section 2) before sweep",
-            variable=self.apply_g1_var)
-        self.chk_apply_g1.pack(side="left", padx=8)
-        self.apply_g2_var = tk.BooleanVar(value=False)
-        self.chk_apply_g2 = ttk.Checkbutton(
-            af, text="Apply Gate 2 target (section 2) before sweep",
-            variable=self.apply_g2_var)
-        self.chk_apply_g2.pack(side="left", padx=8)
+        ttk.Label(af, text="Plain sweep:").pack(side="left")
+        self.rec_g1_var = tk.BooleanVar(value=False)
+        self.chk_rec_g1 = ttk.Checkbutton(
+            af, text="Record Gate 1 voltage column (gate not driven)",
+            variable=self.rec_g1_var)
+        self.chk_rec_g1.pack(side="left", padx=8)
+        af2 = ttk.Frame(loop)
+        af2.pack(fill="x", pady=(2, 0))
+        self.rec_g2_var = tk.BooleanVar(value=False)
+        self.chk_rec_g2 = ttk.Checkbutton(
+            af2, text="Record Gate 2 voltage column (gate not driven)",
+            variable=self.rec_g2_var)
+        self.chk_rec_g2.pack(side="left", padx=8)
+
+        # Newer ICE revision: independent readback of the non-swept gate in
+        # single-gate loops. Keep this option on a separate row for laptops.
+        held_row = ttk.Frame(loop)
+        held_row.pack(fill="x", pady=(2, 0))
+        self.held_readback_var = tk.BooleanVar(value=False)
+        self.chk_held_readback = ttk.Checkbutton(
+            held_row, text="Single-gate loops: record held-gate voltage readback (V)",
+            variable=self.held_readback_var)
+        self.chk_held_readback.pack(side="left", padx=8)
+
+        # Returning the gates to 0 V after a gate loop is a user choice,
+        # not a program default.
+        # Own row so the text is not cut next to the docked log.
+        held_row2 = ttk.Frame(loop)
+        held_row2.pack(fill="x", pady=(2, 0))
+        self.return_gates_var = tk.BooleanVar(value=False)
+        self.chk_return_gates = ttk.Checkbutton(
+            held_row2, text="Return gates to 0 V after loop",
+            variable=self.return_gates_var)
+        self.chk_return_gates.pack(side="left", padx=8)
 
         for e in (self.ent_g1_start, self.ent_g1_end, self.ent_g1_loop_step,
                   self.ent_g2_start, self.ent_g2_end, self.ent_g2_loop_step,
@@ -776,8 +1066,8 @@ class IVVISweeperImproved:
             e.bind('<KeyRelease>', lambda ev: self._update_loop_points_label())
 
         # === 6. SAVE + EXECUTION ===
-        ex = ttk.LabelFrame(self.main_frame, text="6. Save & Execution", padding=10)
-        ex.pack(fill="x", pady=5)
+        ex = ttk.LabelFrame(self.main_frame, text="Save & execute", padding=7)
+        ex.pack(fill="x", pady=(1, 0))
         row0 = ttk.Frame(ex)
         row0.pack(fill="x")
         ttk.Label(row0, text="Save Directory:").pack(side="left", padx=5)
@@ -785,25 +1075,237 @@ class IVVISweeperImproved:
         self.ent_dir.insert(0, self.saved_params['save_dir'])
         self.ent_dir.pack(side="left", padx=5, fill="x", expand=True)
         ttk.Button(row0, text="Browse...", command=self.browse_directory).pack(side="left", padx=5)
+        ttk.Label(row0, text="Prefix:").pack(side="left", padx=(10, 5))
+        self.ent_prefix = ttk.Entry(row0, width=10)
+        self.ent_prefix.insert(0, self.saved_params['file_prefix'])
+        self.ent_prefix.pack(side="left")
 
         row1 = ttk.Frame(ex)
-        row1.pack(pady=5)
-        self.btn_run = ttk.Button(row1, text="RUN SWEEP", command=self.start_sweep, width=15)
-        self.btn_run.pack(side="left", padx=20)
-        self.btn_abort = ttk.Button(row1, text="ABORT", command=self.abort_sweep, width=10,
-                                    state="disabled")
-        self.btn_abort.pack(side="left", padx=20)
-        self.lbl_progress = ttk.Label(row1, text="Ready", font=("Arial", 10))
-        self.lbl_progress.pack(side="left", padx=20)
+        row1.pack(pady=4)
+        self.btn_run = tk.Button(row1, text="RUN SWEEP", command=self.start_sweep,
+                                 width=15, bg=COLORS["run"], fg=COLORS["action_text"],
+                                 activebackground=COLORS["run_hover"],
+                                 activeforeground=COLORS["action_text"],
+                                 font=("Segoe UI", 10, "bold"),
+                                 relief="flat", bd=0, padx=10, pady=6, cursor="hand2")
+        self.btn_run.pack(side="left", padx=8)
+        self.btn_abort = tk.Button(row1, text="ABORT", command=self.abort_sweep,
+                                   width=10, bg=COLORS["abort"], fg=COLORS["action_text"],
+                                   activebackground=COLORS["abort_hover"],
+                                   activeforeground=COLORS["action_text"],
+                                   font=("Segoe UI", 10, "bold"),
+                                   relief="flat", bd=0, padx=10, pady=6, cursor="hand2",
+                                   state="disabled")
+        self.btn_abort.pack(side="left", padx=8)
+        self.lbl_progress = ttk.Label(row1, text="Ready",
+                                      font=("Segoe UI", 10, "bold"))
+        self.lbl_progress.pack(side="left", padx=10)
 
-        # === LOG ===
-        logf = ttk.LabelFrame(self.main_frame, text="Log", padding=10)
-        logf.pack(fill="both", expand=True, pady=5)
-        self.log_text = tk.Text(logf, height=8, state="disabled", bg="#f0f0f0", font=("Consolas", 9))
+        # === LOG (docked right, always visible; divider is draggable) ===
+        logf = ttk.LabelFrame(body, text="Instrument & measurement messages", padding=8)
+        body.add(logf, weight=0)
+        self.log_text = tk.Text(logf, height=8, width=42, wrap="word",
+                                state="disabled",
+                                bg=COLORS["log_background"], fg=COLORS["log_text"],
+                                insertbackground=COLORS["log_cursor"],
+                                selectbackground=COLORS["log_selection"],
+                                font=("Consolas", 9), relief="flat",
+                                padx=8, pady=6)
         self.log_text.pack(fill="both", expand=True)
+
+        # === 7. SEQUENCE (JSON step list; GUI values are the defaults) ===
+        sequence_tab = self._scrollable_tab("Sequence")
+
+        sq = ttk.LabelFrame(sequence_tab, text="Measurement sequence", padding=7)
+        sq.pack(fill="both", expand=True, pady=5)
+        sqrow = ttk.Frame(sq)
+        sqrow.pack(fill="x")
+        ttk.Button(sqrow, text="Load sequence...",
+                   command=self.load_sequence_file).pack(side="left")
+        self.btn_seq_run = tk.Button(sqrow, text="RUN SEQUENCE",
+                                     command=self.run_sequence, width=15,
+                                     bg=COLORS["run"], fg=COLORS["action_text"],
+                                     activebackground=COLORS["run_hover"],
+                                     activeforeground=COLORS["action_text"],
+                                     font=("Segoe UI", 10, "bold"),
+                                     relief="flat", bd=0, padx=10, pady=4,
+                                     cursor="hand2")
+        self.btn_seq_run.pack(side="left", padx=12)
+        self.lbl_seq_total = ttk.Label(sqrow, text="no sequence loaded",
+                                       font=("Segoe UI", 10, "bold"))
+        self.lbl_seq_total.pack(side="left", padx=10)
+        self.lbl_seq_path = ttk.Label(sq, text="File: ---", style="Muted.TLabel")
+        self.lbl_seq_path.pack(anchor="w", pady=(4, 0))
+
+        # step editor: build sequences without writing JSON by hand.
+        # 'Capture GUI' snapshots the current Sweep setup as one step.
+        ops = ttk.Frame(sq)
+        ops.pack(fill="x", pady=(4, 0))
+        ttk.Button(ops, text="Add step...",
+                   command=lambda: self.seq_edit_step(-1)).pack(side="left")
+        ttk.Button(ops, text="Capture GUI",
+                   command=self.seq_capture_gui).pack(side="left", padx=4)
+        ttk.Button(ops, text="Edit...",
+                   command=lambda: self.seq_edit_step(None)).pack(side="left")
+        ttk.Button(ops, text="Delete",
+                   command=self.seq_delete_step).pack(side="left", padx=4)
+        ttk.Button(ops, text="Clear all",
+                   command=self.seq_clear_all).pack(side="left")
+        ttk.Button(ops, text="Up",
+                   command=lambda: self.seq_move_step(-1)).pack(side="left")
+        ttk.Button(ops, text="Down",
+                   command=lambda: self.seq_move_step(1)).pack(side="left", padx=4)
+        ttk.Button(ops, text="Save as...",
+                   command=self.seq_save_file).pack(side="left", padx=(16, 0))
+        ttk.Button(ops, text="Help / examples",
+                   command=self.seq_help).pack(side="left", padx=4)
+
+        treef = ttk.Frame(sq)
+        treef.pack(fill="both", expand=True, pady=(4, 0))
+        cols = ("idx", "name", "type", "mode", "bias", "gates", "repeat")
+        self.seq_tree = ttk.Treeview(treef, columns=cols, show="headings",
+                                     height=10, selectmode="extended")
+        headings = {"idx": "#", "name": "Name", "type": "Type", "mode": "Loop mode",
+                    "bias": "Bias (sp1..sp2/step)", "gates": "Gates",
+                    "repeat": "Repeat"}
+        widths = {"idx": 34, "name": 170, "type": 60, "mode": 90,
+                  "bias": 150, "gates": 190, "repeat": 60}
+        for c in cols:
+            self.seq_tree.heading(c, text=headings[c])
+            self.seq_tree.column(c, width=widths[c], anchor="w",
+                                 stretch=(c in ("name", "bias", "gates")))
+        seqbar = ttk.Scrollbar(treef, orient="vertical", command=self.seq_tree.yview)
+        self.seq_tree.configure(yscrollcommand=seqbar.set)
+        seqbar.pack(side="right", fill="y")
+        self.seq_tree.pack(side="left", fill="both", expand=True)
+        # double-click a row to edit that step
+        self.seq_tree.bind("<Double-1>",
+                           lambda e: self.seq_edit_step(None))
+        # Delete key removes the selected step(s)
+        self.seq_tree.bind("<Delete>",
+                           lambda e: self.seq_delete_step())
+        ttk.Label(sq, text="Each step overrides the current Sweep setup values "
+                           "(missing keys = GUI values). Keys: name, type "
+                           "(sweep/wait), repeat, save_subdir, prefix, mode, "
+                           "sweep_type,\n"
+                           "bias {sp1,sp2,step,delay,compliance}, gates {g1/g2 "
+                           "{start,end,step,compliance,nplc,target}}, settle, "
+                           "loop_ramp_step (mV),\n"
+                           "loop_ramp_delay, points (movement), dual_outer, "
+                           "held_readback, record_gates, return_gates. "
+                           "'#' comments allowed.",
+                  style="Muted.TLabel", justify="left").pack(anchor="w", pady=(6, 0))
 
         self._update_ui_labels()
         self._toggle_loop_entries()
+
+    def _scrollable_tab(self, title):
+        """Scrollable tab (vertical + horizontal); still usable at 1366x768
+        and high DPI. The frame stretches to the canvas width when the window
+        is wide enough, and scrolls sideways when the content is wider."""
+        outer = ttk.Frame(self.tabs)
+        self.tabs.add(outer, text=f"  {title}  ")
+        canvas = tk.Canvas(outer, bg=COLORS["canvas"], highlightthickness=0,
+                           borderwidth=0)
+        self._tab_canvases.append(canvas)  # recolored by apply_theme
+        vbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        hbar = ttk.Scrollbar(outer, orient="horizontal", command=canvas.xview)
+        canvas.configure(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
+        vbar.pack(side="right", fill="y")
+        hbar.pack(side="bottom", fill="x")
+        canvas.pack(side="left", fill="both", expand=True)
+        body = ttk.Frame(canvas, padding=(6, 6, 8, 8))
+        window = canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda _e: canvas.configure(
+            scrollregion=canvas.bbox("all")))
+
+        def on_canvas_config(e):
+            # stretch the frame to the canvas size ONLY when the content is
+            # smaller; leave natural size otherwise so BOTH scrollbars work
+            # (forcing height would clip tall content and kill vertical scroll)
+            if body.winfo_reqwidth() <= e.width:
+                canvas.itemconfigure(window, width=e.width)
+            if body.winfo_reqheight() <= e.height:
+                canvas.itemconfigure(window, height=e.height)
+        canvas.bind("<Configure>", on_canvas_config)
+
+        # Windows uses delta increments of 120; scroll only over this tab.
+        # Shift+wheel pans horizontally (same direction as vertical scroll).
+        def wheel(event):
+            if getattr(event, "state", 0) & 0x0001:  # Shift held
+                canvas.xview_scroll(-int(event.delta / 120) if event.delta else 0,
+                                    "units")
+            else:
+                canvas.yview_scroll(
+                    -int(event.delta / 120) if event.delta else 0, "units")
+        def bind_wheel(widget):
+            widget.bind("<MouseWheel>", wheel, add="+")
+            for child in widget.winfo_children():
+                bind_wheel(child)
+        # Mouse wheel on blank tab area (and on the canvas). The scrollbar
+        # also works for controls not caught by the wheel binding.
+        canvas.bind("<MouseWheel>", wheel)
+        outer.bind("<MouseWheel>", wheel)
+        return body
+
+    def _setup_style(self):
+        """Build every ttk style from the COLORS palette at the top of this file."""
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        c = COLORS
+        self.root.configure(bg=c["background"])
+        style.configure(".", font=("Segoe UI", 9), background=c["background"],
+                        foreground=c["text"])
+        style.configure("TFrame", background=c["background"])
+        style.configure("TLabelframe", background=c["surface"], borderwidth=1,
+                        bordercolor=c["border"], relief="solid")
+        style.configure("TLabelframe.Label", background=c["background"],
+                        font=("Segoe UI Semibold", 10), foreground=c["accent"])
+        style.configure("TLabel", background=c["background"], foreground=c["text"])
+        style.configure("Muted.TLabel", background=c["background"],
+                        foreground=c["muted_text"])
+        style.configure("TButton", padding=(8, 4), background=c["button"],
+                        foreground=c["text"], bordercolor=c["border"])
+        style.map("TButton", background=[("active", c["button_hover"])])
+        style.configure("TCheckbutton", padding=2, background=c["background"])
+        style.configure("TRadiobutton", padding=2, background=c["background"])
+        # clam's built-in hover state is a hardcoded near-white flash
+        # (#eeebe7); map it to the palette so dark mode does not blink
+        style.map("TCheckbutton", background=[("active", c["button_hover"])])
+        style.map("TRadiobutton", background=[("active", c["button_hover"])])
+        # sequence step table (Treeview) follows the palette too
+        style.configure("Treeview", background=c["surface"],
+                        foreground=c["text"], fieldbackground=c["surface"],
+                        rowheight=22, bordercolor=c["border"])
+        style.configure("Treeview.Heading", background=c["button"],
+                        foreground=c["text"], font=("Segoe UI", 9, "bold"))
+        style.map("Treeview", background=[("selected", c["log_selection"])])
+        style.map("Treeview.Heading", background=[("active", c["button_hover"])])
+        style.configure("TCombobox", padding=2)
+        style.configure("TEntry", padding=3)
+        # input fields get EXPLICIT field/text colors: without this the
+        # entries inherit the theme foreground (light in dark mode) over
+        # the default white field background -> unreadable text
+        style.configure("TEntry", fieldbackground=c["field"],
+                        foreground=c["text"], insertcolor=c["text"])
+        style.configure("TCombobox", fieldbackground=c["field"],
+                        foreground=c["text"])
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", c["field"])],
+                  foreground=[("readonly", c["text"])])
+        style.configure("TNotebook", background=c["background"], borderwidth=0)
+        style.configure("TNotebook.Tab", padding=(16, 7),
+                        background=c["tab_inactive"],
+                        foreground=c["tab_inactive_text"])
+        style.map("TNotebook.Tab",
+                  background=[("selected", c["surface"])],
+                  foreground=[("selected", c["accent"])])
+        # visible grab handle between the tab area and the docked log
+        style.configure("TPanedwindow", background=c["border"])
+        style.configure("Sash", sashthickness=6, background=c["border"])
 
     # ==================== LOOP HELPERS ====================
 
@@ -845,13 +1347,20 @@ class IVVISweeperImproved:
         self.rb_dual_outer1.config(state=order_state)
         self.rb_dual_outer2.config(state=order_state)
 
-        # 'apply gate target' checkboxes only relevant without a gate loop
-        apply_state = "normal" if mode == "none" else "disabled"
-        self.chk_apply_g1.config(state=apply_state)
-        self.chk_apply_g2.config(state=apply_state)
-        for gi, var in ((1, self.apply_g1_var), (2, self.apply_g2_var)):
+        # 'record gate voltage' checkboxes only relevant without a gate loop
+        # (in loop modes both gate columns are always written)
+        rec_state = "normal" if mode == "none" else "disabled"
+        self.chk_rec_g1.config(state=rec_state)
+        self.chk_rec_g2.config(state=rec_state)
+        # held-gate readback only meaningful in single-gate loop modes
+        # (in dual/movement loops both gates are already recorded)
+        held_state = "normal" if mode in ("gate1", "gate2") else "disabled"
+        self.chk_held_readback.config(state=held_state)
+        self.chk_return_gates.config(
+            state="normal" if mode != "none" else "disabled")
+        for gi, var in ((1, self.rec_g1_var), (2, self.rec_g2_var)):
             if mode == "none" and var.get() and self.gates[gi - 1].inst is None:
-                self.log(f"Note: 'Apply Gate {gi} target' is checked but "
+                self.log(f"Note: 'Record Gate {gi} voltage' is checked but "
                          f"Gate {gi} is not connected")
 
         need = {"gate1": [1], "gate2": [2], "dual": [1, 2], "movement": [1, 2]}.get(mode, [])
@@ -942,7 +1451,6 @@ class IVVISweeperImproved:
                 self.log("No instruments found")
         except Exception as e:
             self.log(f"Scan error: {e}")
-
     def connect_bias(self):
         addr = self.bias_combo.get()
         if not addr:
@@ -1016,21 +1524,21 @@ class IVVISweeperImproved:
 
     def update_bias_status(self):
         if not self.bias_inst:
-            self.btn_bias_term.config(text="Term: ---", bg="#e0e0e0")
-            self.btn_bias_out.config(text="Out: ---", bg="#e0e0e0")
+            self.btn_bias_term.config(text="Term: ---", bg=COLORS["status_neutral"])
+            self.btn_bias_out.config(text="Out: ---", bg=COLORS["status_neutral"])
             return
         try:
             term = self.bias_inst.check_terminals()
             self.btn_bias_term.config(text="Term: FRONT" if "FRON" in term else "Term: REAR",
-                                      bg="#90ee90" if "FRON" in term else "orange")
+                                      bg=COLORS["status_on"] if "FRON" in term else COLORS["status_rear"])
         except Exception:
-            self.btn_bias_term.config(text="Term: ???", bg="grey")
+            self.btn_bias_term.config(text="Term: ???", bg=COLORS["status_error"])
         try:
             on = self.bias_inst.source_enabled
             self.btn_bias_out.config(text="Out: ON" if on else "Out: OFF",
-                                     bg="#90ee90" if on else "#ffcccb")
+                                     bg=COLORS["status_on"] if on else COLORS["status_off"])
         except Exception:
-            self.btn_bias_out.config(text="Out: ???", bg="grey")
+            self.btn_bias_out.config(text="Out: ???", bg=COLORS["status_error"])
 
     def refresh_all_status(self):
         self.update_bias_status()
@@ -1050,70 +1558,110 @@ class IVVISweeperImproved:
         if not self.bias_inst:
             messagebox.showerror("Error", "Bias instrument not connected (must be Keithley 2450)")
             return
+        try:
+            params = self._collect_sweep_params()
+        except ValueError as e:
+            messagebox.showerror("Error", str(e))
+            return
+        self.set_busy()
+        threading.Thread(target=self._run_sweep_thread, args=(params,), daemon=True).start()
+
+    def _collect_sweep_params(self, ov=None):
+        """Read the GUI sweep settings into a validated params dict for
+        _run_sweep_thread. `ov` is an optional sequence-step override dict
+        (same key names as the sequence JSON); override values win over the
+        GUI entries. Raises ValueError with a user-facing message."""
+        ov = ov or {}
+        bias_ov = ov.get('bias') or {}
+        gates_ov = ov.get('gates') or {}
+        g1ov = gates_ov.get('g1') or {}
+        g2ov = gates_ov.get('g2') or {}
+
+        def pick(section, key, widget):
+            # sequence override wins over the GUI entry
+            if key in section:
+                return str(section[key])
+            return widget.get()
+
+        def flag(key, var):
+            if key in ov:
+                return bool(ov[key])
+            return bool(var.get())
 
         try:
-            sp1 = float(self.ent_sp1.get())
-            sp2 = float(self.ent_sp2.get())
-            step = abs(float(self.ent_step.get()))
-            delay = float(self.ent_delay.get())
-            compliance = float(self.ent_compliance.get())
-            save_dir = self.ent_dir.get()
+            sp1 = float(pick(bias_ov, 'sp1', self.ent_sp1))
+            sp2 = float(pick(bias_ov, 'sp2', self.ent_sp2))
+            step = abs(float(pick(bias_ov, 'step', self.ent_step)))
+            delay = float(pick(bias_ov, 'delay', self.ent_delay))
+            compliance = float(pick(bias_ov, 'compliance', self.ent_compliance))
         except ValueError:
-            messagebox.showerror("Error", "Invalid numeric parameters")
-            return
-        if not save_dir:
-            messagebox.showerror("Error", "Please select a save directory")
-            return
+            raise ValueError("Invalid numeric parameters")
 
-        mode = self.loop_mode_var.get()
-        # in 'none' mode the user may still ask for gates to be set to their
-        # manual targets before the single sweep runs
-        apply_gates = []
+        save_dir = str(ov.get('save_dir', self.ent_dir.get()))
+        subdir = str(ov.get('save_subdir', '')).strip()
+        if subdir:  # per-step sub-folder inside the save directory
+            save_dir = os.path.join(save_dir, subdir)
+        # optional file-name prefix (sequence override wins); characters
+        # Windows forbids in file names are dropped
+        prefix = re.sub(r'[<>:"/\\|?*]', '',
+                        str(ov.get('prefix', self.ent_prefix.get())).strip())
+        if not save_dir:
+            raise ValueError("Please select a save directory")
+
+        sweep_type = str(ov.get('sweep_type', self.sweep_type_var.get()))
+        mode = str(ov.get('mode', self.loop_mode_var.get()))
+        # plain-sweep mode: gates are NEVER driven by the sweep (control them
+        # manually via section 2). The checkboxes only choose which gate
+        # voltages get documented as columns in the file.
+        record_gates = []
         if mode == "none":
-            apply_gates = [gi for gi in (1, 2)
-                           if (self.apply_g1_var.get() if gi == 1
-                               else self.apply_g2_var.get())]
+            if 'record_gates' in ov:
+                record_gates = [int(g) for g in ov['record_gates']]
+            else:
+                record_gates = [gi for gi in (1, 2)
+                                if (self.rec_g1_var.get() if gi == 1
+                                    else self.rec_g2_var.get())]
         points = [(None, None)]
         gate_cfg = {}
         settle = ramp_step = ramp_delay = 0.0
 
-        if mode != "none" or apply_gates:
+        if mode != "none":
             try:
-                settle = float(self.ent_gate_settle.get())
-                ramp_step = abs(float(self.ent_loop_ramp_step.get())) / 1000.0
-                ramp_delay = float(self.ent_loop_ramp_delay.get())
-                g1s = float(self.ent_g1_start.get())
-                g1e = float(self.ent_g1_end.get())
-                g1st = abs(float(self.ent_g1_loop_step.get()))
-                g2s = float(self.ent_g2_start.get())
-                g2e = float(self.ent_g2_end.get())
+                settle = float(pick(ov, 'settle', self.ent_gate_settle))
+                ramp_step = abs(float(pick(ov, 'loop_ramp_step',
+                                           self.ent_loop_ramp_step))) / 1000.0
+                ramp_delay = float(pick(ov, 'loop_ramp_delay',
+                                        self.ent_loop_ramp_delay))
+                g1s = float(pick(g1ov, 'start', self.ent_g1_start))
+                g1e = float(pick(g1ov, 'end', self.ent_g1_end))
+                g2s = float(pick(g2ov, 'start', self.ent_g2_start))
+                g2e = float(pick(g2ov, 'end', self.ent_g2_end))
             except ValueError as e:
-                messagebox.showerror("Error", f"Invalid gate loop parameters: {e}")
-                return
+                raise ValueError(f"Invalid gate loop parameters: {e}")
             if ramp_step == 0 or ramp_delay < 0 or settle < 0:
-                messagebox.showerror("Error",
-                                     "Gate loop ramp step must be non-zero; "
-                                     "settle and ramp delay must be >= 0")
-                return
+                raise ValueError("Gate loop ramp step must be non-zero; "
+                                 "settle and ramp delay must be >= 0")
 
         if mode != "none":
             need = {"gate1": [1], "gate2": [2], "dual": [1, 2], "movement": [1, 2]}[mode]
             for gi in need:
                 if self.gates[gi - 1].inst is None:
-                    messagebox.showerror("Error",
-                                         f"Loop mode requires Gate {gi} to be connected")
-                    return
+                    raise ValueError(f"Loop mode requires Gate {gi} to be connected")
                 ch = self.gates[gi - 1]
+                gov = g1ov if gi == 1 else g2ov
                 try:
-                    gate_cfg[f'g{gi}_compliance'] = float(ch.ent_compliance.get())
-                    gate_cfg[f'g{gi}_nplc'] = float(ch.ent_nplc.get())
+                    gate_cfg[f'g{gi}_compliance'] = float(
+                        pick(gov, 'compliance', ch.ent_compliance))
+                    gate_cfg[f'g{gi}_nplc'] = float(
+                        pick(gov, 'nplc', ch.ent_nplc))
                 except ValueError:
-                    messagebox.showerror("Error",
-                                         f"Invalid gate {gi} compliance/NPLC parameters")
-                    return
+                    raise ValueError(f"Invalid gate {gi} compliance/NPLC parameters")
 
             def held_value(gi):
                 """Constant voltage for a connected but non-looped gate."""
+                gov = g2ov if gi == 2 else g1ov
+                if 'target' in gov:
+                    return float(gov['target'])
                 ch = self.gates[gi - 1]
                 if ch.inst is None:
                     return None
@@ -1121,16 +1669,15 @@ class IVVISweeperImproved:
 
             try:
                 if mode in ("gate1", "dual"):
+                    g1st = abs(float(pick(g1ov, 'step', self.ent_g1_loop_step)))
                     list1 = arange_inclusive(g1s, g1e, g1st)
                     if not list1:
-                        messagebox.showerror("Error", "Gate 1 loop produces no points")
-                        return
+                        raise ValueError("Gate 1 loop produces no points")
                 if mode in ("gate2", "dual"):
-                    g2st = abs(float(self.ent_g2_loop_step.get()))
+                    g2st = abs(float(pick(g2ov, 'step', self.ent_g2_loop_step)))
                     list2 = arange_inclusive(g2s, g2e, g2st)
                     if not list2:
-                        messagebox.showerror("Error", "Gate 2 loop produces no points")
-                        return
+                        raise ValueError("Gate 2 loop produces no points")
 
                 if mode == "gate1":
                     held = held_value(2)  # Gate 2 stays at its manual target
@@ -1140,7 +1687,7 @@ class IVVISweeperImproved:
                     points = [(held, v) for v in list2]
                 elif mode == "dual":
                     # full 2D map; nesting order is user-selectable
-                    if self.dual_outer_var.get() == "2":
+                    if str(ov.get('dual_outer', self.dual_outer_var.get())) == "2":
                         # Gate 2 outer loop, Gate 1 inner loop
                         points = [(v1, v2) for v2 in list2 for v1 in list1]
                     else:
@@ -1150,48 +1697,17 @@ class IVVISweeperImproved:
                     # common point count — keeps any linear combination of the
                     # gate voltages (carrier density n, displacement field D)
                     # on a well-defined constant-n or constant-D cut
-                    npts = int(float(self.ent_loop_points.get()))
+                    npts = int(float(pick(ov, 'points', self.ent_loop_points)))
                     if npts < 1:
-                        messagebox.showerror("Error",
-                                             "Movement loop needs at least 1 point")
-                        return
+                        raise ValueError("Movement loop needs at least 1 point")
                     list1 = list(np.linspace(g1s, g1e, npts))
                     list2 = list(np.linspace(g2s, g2e, npts))
                     points = list(zip(list1, list2))
             except ValueError as e:
-                messagebox.showerror("Error",
-                                     f"Invalid held-gate target (enter a valid Target in "
-                                     f"section 2): {e}")
-                return
+                raise ValueError(f"Invalid held-gate target (enter a valid Target "
+                                 f"in section 2): {e}")
 
-        elif apply_gates:
-            # single sweep with gates applied to their manual targets first
-            for gi in apply_gates:
-                if self.gates[gi - 1].inst is None:
-                    messagebox.showerror(
-                        "Error", f"'Apply Gate {gi} target' is checked but Gate {gi} "
-                                 "is not connected")
-                    return
-                ch = self.gates[gi - 1]
-                try:
-                    gate_cfg[f'g{gi}_compliance'] = float(ch.ent_compliance.get())
-                    gate_cfg[f'g{gi}_nplc'] = float(ch.ent_nplc.get())
-                except ValueError:
-                    messagebox.showerror("Error",
-                                         f"Invalid gate {gi} compliance/NPLC parameters")
-                    return
-            try:
-                helds = [float(self.gates[gi - 1].ent_target.get())
-                         if gi in apply_gates else None
-                         for gi in (1, 2)]
-            except ValueError as e:
-                messagebox.showerror("Error",
-                                     f"Invalid gate target (enter a valid Target in "
-                                     f"section 2): {e}")
-                return
-            points = [tuple(helds)]
-
-        sweep_type = self.sweep_type_var.get()
+        # remember the GUI values for the next launch of this dialog
         if sweep_type == "iv":
             keys = ['iv_sp1', 'iv_sp2', 'iv_step', 'iv_delay', 'iv_compliance']
         else:
@@ -1199,22 +1715,770 @@ class IVVISweeperImproved:
         for key, ent in zip(keys, [self.ent_sp1, self.ent_sp2, self.ent_step,
                                    self.ent_delay, self.ent_compliance]):
             self.saved_params[key] = ent.get()
-        self.saved_params['save_dir'] = save_dir
-
-        self.set_busy()
+        self.saved_params['save_dir'] = self.ent_dir.get()
+        self.saved_params['file_prefix'] = prefix
 
         params = {
             'sp1': sp1, 'sp2': sp2, 'step': step, 'delay': delay,
-            'compliance': compliance, 'save_dir': save_dir, 'sweep_type': sweep_type,
+            'compliance': compliance, 'save_dir': save_dir, 'prefix': prefix,
+            'sweep_type': sweep_type,
             'mode': mode, 'points': points, 'settle': settle,
             'loop_ramp_step': ramp_step, 'loop_ramp_delay': ramp_delay,
+            'record_gates': record_gates,
+            'held_readback': (flag('held_readback', self.held_readback_var)
+                              and mode in ("gate1", "gate2")),
+            'return_gates': (flag('return_gates', self.return_gates_var)
+                             and mode != "none"),
         }
         params.update(gate_cfg)
-        threading.Thread(target=self._run_sweep_thread, args=(params,), daemon=True).start()
+        return params
 
     def abort_sweep(self):
+        self._seq_abort = True  # stops the whole sequence, not just this sweep
         self.stop_event.set()
         self.log("Abort requested...")
+
+    # ==================== SEQUENCE (JSON STEP LIST) ====================
+
+    def load_sequence_file(self):
+        path = filedialog.askopenfilename(
+            title="Load measurement sequence",
+            filetypes=[("JSON / text", "*.json *.txt"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            steps = self._parse_sequence_file(path)
+        except Exception as e:
+            messagebox.showerror("Sequence error", f"Cannot load sequence:\n{e}")
+            return
+        self._sequence_steps = steps
+        self._sequence_path = path
+        self.lbl_seq_path.config(text=f"File: {path}")
+        self._fill_sequence_tree()
+        self.log(f"Sequence loaded: {len(steps)} step(s) from "
+                 f"{os.path.basename(path)}")
+
+    @staticmethod
+    def _parse_sequence_file(path):
+        """Read a sequence JSON file ('#' comments allowed, repo convention)."""
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read()
+        stripped = "\n".join(line.split("#", 1)[0] for line in raw.splitlines())
+        data = json.loads(stripped)
+        if not isinstance(data, list) or not data:
+            raise ValueError("sequence file must be a non-empty JSON list of steps")
+        for i, s in enumerate(data):
+            if not isinstance(s, dict):
+                raise ValueError(f"step {i + 1} is not a JSON object")
+            stype = str(s.get("type", "sweep"))
+            if stype not in ("sweep", "wait"):
+                raise ValueError(f"step {i + 1}: unknown type '{stype}' "
+                                 "(use 'sweep' or 'wait')")
+            if stype == "wait":
+                try:
+                    float(s.get("seconds", 0))
+                except (TypeError, ValueError):
+                    raise ValueError(f"step {i + 1}: 'seconds' must be a number")
+            if str(s.get("mode", "none")) not in ("none", "gate1", "gate2",
+                                                  "dual", "movement"):
+                raise ValueError(f"step {i + 1}: unknown mode "
+                                 f"'{s.get('mode')}'")
+            try:
+                if int(s.get("repeat", 1)) < 1:
+                    raise ValueError(f"step {i + 1}: repeat must be >= 1")
+            except (TypeError, ValueError):
+                raise ValueError(f"step {i + 1}: repeat must be a number >= 1")
+        return data
+
+    def _estimate_seq_sweeps(self, step):
+        """Bias sweeps one step will produce (None when not computable)."""
+        mode = str(step.get('mode', self.loop_mode_var.get()))
+        try:
+            if mode == "none":
+                return 1
+            gates = step.get('gates') or {}
+            g1 = gates.get('g1') or {}
+            g2 = gates.get('g2') or {}
+            if mode == "movement":
+                return int(float(step.get('points', self.ent_loop_points.get())))
+            n1 = n2 = None
+            if mode in ("gate1", "dual"):
+                n1 = len(arange_inclusive(float(g1.get('start', self.ent_g1_start.get())),
+                                          float(g1.get('end', self.ent_g1_end.get())),
+                                          abs(float(g1.get('step', self.ent_g1_loop_step.get())))))
+            if mode in ("gate2", "dual"):
+                n2 = len(arange_inclusive(float(g2.get('start', self.ent_g2_start.get())),
+                                          float(g2.get('end', self.ent_g2_end.get())),
+                                          abs(float(g2.get('step', self.ent_g2_loop_step.get())))))
+            if mode == "gate1":
+                return n1
+            if mode == "gate2":
+                return n2
+            return (n1 or 0) * (n2 or 0)
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    def _fill_sequence_tree(self):
+        """Preview the loaded sequence in the Sequence tab table."""
+        self.seq_tree.delete(*self.seq_tree.get_children())
+        total_sweeps, total_wait = 0, 0.0
+        for i, s in enumerate(self._sequence_steps):
+            stype = str(s.get('type', 'sweep'))
+            reps = max(1, int(s.get('repeat', 1)))
+            gates = s.get('gates') or {}
+            gate_txt = []
+            for gi, key in ((1, 'g1'), (2, 'g2')):
+                g = gates.get(key) or {}
+                if 'end' in g:
+                    gate_txt.append(f"G{gi}: {g['start']}..{g['end']}"
+                                    + (f"/{g['step']}" if 'step' in g else ""))
+                elif 'target' in g or 'start' in g:
+                    gate_txt.append(f"G{gi}: {g.get('target', g.get('start'))} V")
+            b = s.get('bias') or {}
+            bias_txt = (f"{b.get('sp1', '?')}..{b.get('sp2', '?')}"
+                        + (f"/{b['step']}" if 'step' in b else "")) if b else ""
+            if stype == 'wait':
+                secs = float(s.get('seconds', 0))
+                total_wait += secs * reps
+            else:
+                n = self._estimate_seq_sweeps(s)
+                total_sweeps += (n * reps) if n is not None else 0
+            self.seq_tree.insert("", "end", values=(
+                i + 1, str(s.get('name', '')), stype,
+                str(s.get('mode', '(GUI)')) if stype == 'sweep' else '',
+                bias_txt, "; ".join(gate_txt), reps))
+        sweeps_txt = f"{total_sweeps} bias sweeps" if total_sweeps else "sweeps: ?"
+        wait_txt = f" + {total_wait:g} s waiting" if total_wait else ""
+        self.lbl_seq_total.config(
+            text=(f"{len(self._sequence_steps)} steps — {sweeps_txt}{wait_txt}"
+                  if self._sequence_steps else "no sequence loaded"))
+
+    # ==================== SEQUENCE EDITOR ====================
+
+    def seq_selected_index(self):
+        sel = self.seq_tree.selection()
+        return self.seq_tree.index(sel[0]) if sel else None
+
+    def seq_edit_step(self, index=None):
+        """Open the step editor. index=-1 creates a new step; index=None
+        edits the selected table row."""
+        if index is None:
+            index = self.seq_selected_index()
+            if index is None:
+                messagebox.showerror("Error", "Select a step in the table first")
+                return
+        step = dict(self._sequence_steps[index]) \
+            if 0 <= index < len(self._sequence_steps) else {}
+        result = self._seq_step_dialog(step)
+        if result is None:
+            return
+        if index == -1:
+            self._sequence_steps.append(result)
+            index = len(self._sequence_steps) - 1
+        else:
+            self._sequence_steps[index] = result
+        self._fill_sequence_tree()
+        children = self.seq_tree.get_children()
+        if children:
+            self.seq_tree.selection_set(children[min(index, len(children) - 1)])
+            self.seq_tree.see(children[min(index, len(children) - 1)])
+
+    def seq_delete_step(self):
+        """Delete ALL selected steps (Ctrl/Shift-click for multi-select) and
+        keep the selection on the row that follows the deleted block."""
+        indices = sorted(self.seq_tree.index(s) for s in self.seq_tree.selection())
+        if not indices:
+            messagebox.showerror("Error", "Select step(s) in the table first")
+            return
+        for i in reversed(indices):
+            del self._sequence_steps[i]
+        self._fill_sequence_tree()
+        children = self.seq_tree.get_children()
+        if children:
+            keep = min(indices[0], len(children) - 1)
+            self.seq_tree.selection_set(children[keep])
+            self.seq_tree.see(children[keep])
+
+    def seq_clear_all(self):
+        if not self._sequence_steps:
+            return
+        if messagebox.askyesno("Clear sequence",
+                               f"Delete all {len(self._sequence_steps)} step(s)?"):
+            self._sequence_steps = []
+            self._fill_sequence_tree()
+
+    def seq_move_step(self, delta):
+        index = self.seq_selected_index()
+        if index is None:
+            messagebox.showerror("Error", "Select a step in the table first")
+            return
+        new = index + delta
+        if not 0 <= new < len(self._sequence_steps):
+            return
+        self._sequence_steps[index], self._sequence_steps[new] = \
+            self._sequence_steps[new], self._sequence_steps[index]
+        self._fill_sequence_tree()
+        children = self.seq_tree.get_children()
+        self.seq_tree.selection_set(children[new])
+        self.seq_tree.see(children[new])
+
+    def seq_save_file(self):
+        if not self._sequence_steps:
+            messagebox.showerror("Error", "No steps to save")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Save sequence", defaultextension=".json",
+            initialfile="sequence.json",
+            filetypes=[("JSON", "*.json"), ("All files", "*.*")])
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self._sequence_steps, f, indent=2)
+        self._sequence_path = path
+        self.lbl_seq_path.config(text=f"File: {path}")
+        self.log(f"Sequence saved: {path}")
+
+    def seq_capture_gui(self):
+        """Snapshot the current Sweep setup values as one new
+        sequence step (fastest way to build a sequence: set the GUI, capture,
+        change one thing, capture again...)."""
+        try:
+            step = {
+                'name': f'from GUI {time.strftime("%H:%M")}',
+                'type': 'sweep',
+                'mode': self.loop_mode_var.get(),
+                'prefix': self.ent_prefix.get().strip(),
+                'sweep_type': self.sweep_type_var.get(),
+                'bias': {'sp1': float(self.ent_sp1.get()),
+                         'sp2': float(self.ent_sp2.get()),
+                         'step': abs(float(self.ent_step.get())),
+                         'delay': float(self.ent_delay.get()),
+                         'compliance': float(self.ent_compliance.get())},
+                'settle': float(self.ent_gate_settle.get()),
+                'loop_ramp_step': abs(float(self.ent_loop_ramp_step.get())),
+                'loop_ramp_delay': float(self.ent_loop_ramp_delay.get()),
+                'points': int(float(self.ent_loop_points.get())),
+                'held_readback': self.held_readback_var.get(),
+                'return_gates': self.return_gates_var.get(),
+            }
+            gates = {}
+            for gi, key in ((1, 'g1'), (2, 'g2')):
+                ch = self.gates[gi - 1]
+                s_ent, e_ent, st_ent = ((self.ent_g1_start, self.ent_g1_end,
+                                         self.ent_g1_loop_step) if gi == 1 else
+                                        (self.ent_g2_start, self.ent_g2_end,
+                                         self.ent_g2_loop_step))
+                gates[key] = {'start': float(s_ent.get()),
+                              'end': float(e_ent.get()),
+                              'step': abs(float(st_ent.get())),
+                              'compliance': float(ch.ent_compliance.get()),
+                              'nplc': float(ch.ent_nplc.get())}
+            step['gates'] = gates
+        except ValueError:
+            messagebox.showerror("Error", "GUI values are not all valid numbers")
+            return
+        self._sequence_steps.append(step)
+        self._fill_sequence_tree()
+        self.log(f"Sequence: captured GUI settings as step "
+                 f"{len(self._sequence_steps)}")
+
+    USER_GUIDE_TEXT = """IV/VI SWEEPER — USER GUIDE
+================================
+
+WHAT THIS PROGRAM DOES
+----------------------
+Runs hysteresis bias sweeps on a Keithley 2450 (voltage or current source)
+while optionally looping gate voltages (2 independent gate sources). Every
+sweep is saved as a numbered CSV in your save directory; gate voltages are
+recorded as extra columns.
+
+1. CONNECT (Instruments tab)
+----------------------------
+- "Scan Instruments" fills the VISA address lists; "Refresh Status"
+  re-reads every output/terminal state.
+- Bias: always a Keithley 2450. "Term:" switches FRONT/REAR terminals,
+  "Out:" toggles the output, "Reset" resets the instrument.
+- Gate 1 / Gate 2: pick the source type (Keithley 2450, Keithley 2604B
+  channel A/B, Yokogawa 7651, Yokogawa GS200) and address. "Term:" only
+  works on a 2450 gate.
+
+2. GATE SOURCES (Instruments tab)
+---------------------------------
+Each gate card: compliance, NPLC (2450 only), manual ramp target/step/
+delay, "Ramp Gate", "Configure Source", "Measure Once". The plain sweep
+never drives the gates — control them here.
+
+3. SWEEP SETUP
+--------------
+- Measurement mode: IV (source V, measure I) or VI (source I, measure V).
+- Bias sweep: Sp1/Sp2/Step/Delay + compliance (A for IV, V for VI).
+- Loop modes:
+    Bias only    one hysteresis sweep; gates stay under manual control
+    Gate 1/2     bias sweep at every gate voltage (other gate held at its
+                 manual Target, or at the value given in a sequence step)
+    Dual 2D      full 2D map; nesting order selectable (G1/G2 outer)
+    Movement     both gates move together along a line (constant-n /
+                 constant-D cuts), common point count
+- "Return gates to 0 V after loop" is an OPTION (checkbox) — unchecked,
+  the gates are left where the loop ended.
+- The tab scrolls vertically (wheel) and horizontally (Shift+wheel).
+
+4. SAVE & EXECUTE
+-----------------
+Pick a Save Directory, press RUN SWEEP (ABORT stops). Files are named
+IV_007_G1_1.000V_Sp1_1000mV_...  with sequential numbers continuing past
+existing files. The divider between the tabs and the log is draggable.
+
+"Theme:" switches light/dark live.
+
+5. SEQUENCE (right-most tab)
+----------------------------
+Automate long measurements: a list of steps, each overriding the current
+Sweep-setup values (missing keys = GUI values). Build it WITHOUT writing
+JSON: set the GUI and press "Capture GUI" for each configuration, or use
+"Add step..." (full editor; blank fields inherit GUI values). Edit with
+double-click; reorder with Up/Down; "Save as..." writes a JSON file you
+can reload or hand-edit ('#' comments allowed). "Help / examples" has the
+key reference and insertable examples. ABORT stops the current sweep and
+the whole sequence.
+
+EXAMPLE MEASUREMENTS
+====================
+Example 1 — careful first measurement
+  1. Connect bias; set IV, Sp1/Sp2 = +/-100 mV, step 5 mV, compliance
+     100 nA. Save directory -> RUN SWEEP. Check the CSV.
+  2. Ramp Gate 1 manually to a few volts and repeat.
+
+Example 2 — gate sweep
+  Loop mode "Gate 1 loop", Start -4 V, End 4 V, Step 0.5 V, Settle 1 s.
+  Tick "Return gates to 0 V after loop" if you want the gates back at 0.
+  RUN SWEEP -> one CSV per gate voltage, named by voltage.
+
+Example 3 — overnight run (Sequence tab)
+  "Help / examples" -> "Insert example: bias ladder + gate map" gives a
+  working skeleton. Edit the values with double-click, Save as...,
+  RUN SEQUENCE.
+
+SAFETY NOTES
+------------
+- Gate voltages always ramp slowly (ramp step/delay), never jump.
+- Closing the program or aborting does not switch outputs off; it only
+  stops the automation.
+"""
+    def show_user_guide(self):
+        """Program-wide user guide window (how to use + examples)."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("User guide")
+        dlg.configure(bg=COLORS["background"])
+        dlg.transient(self.root)
+        dlg.geometry("760x640")
+        txt = tk.Text(dlg, wrap="word",
+                      bg=COLORS["log_background"], fg=COLORS["log_text"],
+                      font=("Consolas", 9), relief="flat", padx=10, pady=8)
+        bar = ttk.Scrollbar(dlg, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+        txt.insert("1.0", self.USER_GUIDE_TEXT)
+        txt.config(state="disabled")
+        ttk.Button(dlg, text="Close", command=dlg.destroy).pack(side="bottom",
+                                                                pady=6)
+
+    SEQ_HELP_TEXT = """HOW SEQUENCES WORK
+==================
+A sequence is a flat list of steps, run top to bottom. Every step OVERRIDES
+the current Sweep setup GUI values; keys left out inherit the GUI values.
+Fastest workflow: set the GUI, press "Capture GUI", change one thing,
+capture again.
+
+Step types
+----------
+  sweep (default)  one full measurement as configured in Sweep setup
+  wait             pause; "seconds" required (abortable via ABORT)
+
+Step keys (all optional unless noted)
+-------------------------------------
+  name            label shown in the table and log
+  type            "sweep" or "wait"
+  repeat          run this step N times (default 1; files auto-number)
+  save_subdir     write this step's files into a sub-folder of Save Directory
+  prefix          text inserted into every file name (after IV_007 / VI_007)
+  mode            none | gate1 | gate2 | dual | movement
+  sweep_type      "iv" or "vi"
+  bias            { sp1, sp2, step, delay, compliance }
+  gates           { g1, g2 } each { start, end, step, compliance, nplc,
+                   target }  ("target" = held-gate voltage in single-gate loops)
+  settle, loop_ramp_step (mV), loop_ramp_delay, points (movement),
+  dual_outer      "1" or "2"  (which gate is outer in dual 2D maps)
+  held_readback, record_gates ([1,2]),
+  return_gates   true/false override of the GUI checkbox
+
+Nesting / long runs
+-------------------
+There is no nested loop construct; expand it flat — chain steps and use
+"repeat" / save_subdir to organize long runs.
+
+Safety: gate moves always ramp slowly; ABORT stops the current sweep and
+the whole sequence.
+"""
+
+    SEQ_EXAMPLE_LADDER = [
+        {"name": "careful first look", "repeat": 2,
+         "bias": {"sp1": 200, "sp2": -200, "step": 5, "compliance": 1e-9},
+         "save_subdir": "low_bias"},
+        {"name": "wider span",
+         "bias": {"sp1": 1000, "sp2": -1000, "step": 10, "compliance": 1e-8}},
+        {"name": "settle 5 min", "type": "wait", "seconds": 300},
+        {"name": "gate map at working bias", "mode": "dual",
+         "gates": {"g1": {"start": -3, "end": 3, "step": 1},
+                   "g2": {"start": -3, "end": 3, "step": 1}},
+         "return_gates": True},
+    ]
+
+    def seq_help(self):
+        """Sequence help dialog: format reference + insertable examples."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Sequence help & examples")
+        dlg.configure(bg=COLORS["background"])
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        txt = tk.Text(dlg, wrap="word", width=78, height=26,
+                      bg=COLORS["log_background"], fg=COLORS["log_text"],
+                      font=("Consolas", 9), relief="flat", padx=8, pady=6)
+        bar = ttk.Scrollbar(dlg, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+        txt.insert("1.0", self.SEQ_HELP_TEXT)
+        txt.config(state="disabled")
+
+        def add_example(steps, label):
+            def _add():
+                self._sequence_steps.extend([dict(s) for s in steps])
+                self._fill_sequence_tree()
+                self.log(f"Sequence: appended example '{label}' "
+                         f"({len(steps)} steps)")
+                dlg.destroy()
+            return _add
+
+        btns = ttk.Frame(dlg)
+        btns.pack(fill="x", side="bottom", padx=8, pady=8)
+        ttk.Button(btns, text="Insert example: bias ladder + gate map",
+                   command=add_example(self.SEQ_EXAMPLE_LADDER,
+                                       "bias ladder")).pack(side="left",
+                                                            padx=6)
+        ttk.Button(btns, text="Close", command=dlg.destroy).pack(
+            side="right")
+
+    def _seq_step_dialog(self, step):
+        """Modal editor for ONE sequence step.
+
+        Empty numeric field = inherit the GUI value at run time (same rule
+        as the JSON file). Flag combos: blank = inherit, 'on'/'off' override.
+        Returns the new step dict, or None when cancelled.
+        """
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Sequence step")
+        dlg.configure(bg=COLORS["background"])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        step = step or {}
+        stype = str(step.get('type', 'sweep'))
+        entries = {}   # (key, subkey) -> Entry, subkey None for top-level
+        combos = {}    # flag name -> tri-state combobox ('' / on / off)
+
+        def get_val(key, sub=None):
+            if sub is None:
+                v = step.get(key)
+            else:
+                v = (step.get(key) or {}).get(sub)
+            return '' if v is None else str(v)
+
+        def frow(parent, label, key, sub=None, width=9):
+            ttk.Label(parent, text=label).pack(side="left")
+            ent = ttk.Entry(parent, width=width)
+            ent.insert(0, get_val(key, sub))
+            ent.pack(side="left", padx=(3, 14))
+            entries[(key, sub)] = ent
+            return ent
+
+        def flag_row(parent, label, key):
+            ttk.Label(parent, text=label).pack(side="left", padx=(0, 3))
+            v = step.get(key)
+            cb = ttk.Combobox(parent, values=["", "on", "off"], width=4,
+                              state="readonly")
+            cb.set("" if v is None else ("on" if v else "off"))
+            cb.pack(side="left", padx=(0, 16))
+            combos[key] = cb
+
+        # --- header: name / type / repeat / wait seconds ---
+        top = ttk.Frame(dlg)
+        top.pack(fill="x", padx=10, pady=8)
+        frow(top, "Name:", 'name', width=22)
+        ttk.Label(top, text="Type:").pack(side="left")
+        type_cb = ttk.Combobox(top, values=["sweep", "wait"], width=6,
+                               state="readonly")
+        type_cb.set(stype)
+        type_cb.pack(side="left", padx=(3, 14))
+        frow(top, "Repeat:", 'repeat', width=4)
+
+        waitf = ttk.LabelFrame(dlg, text="Wait step", padding=5)
+        waitf.pack(fill="x", padx=10, pady=4)
+        frow(waitf, "Seconds:", 'seconds', width=9)
+
+        # --- bias ---
+        biasf = ttk.LabelFrame(dlg, text="Bias sweep (blank = GUI value)",
+                               padding=5)
+        biasf.pack(fill="x", padx=10, pady=4)
+        brow = ttk.Frame(biasf)
+        brow.pack(fill="x")
+        for lbl, k in (("Sp1:", 'sp1'), ("Sp2:", 'sp2'), ("Step:", 'step'),
+                       ("Delay:", 'delay'), ("Compliance:", 'compliance')):
+            ttk.Label(brow, text=lbl).pack(side="left")
+            ent = ttk.Entry(brow, width=9)
+            ent.insert(0, get_val('bias', k))
+            ent.pack(side="left", padx=(3, 14))
+            entries[('bias', k)] = ent
+        sweep_type_row = ttk.Frame(biasf)
+        sweep_type_row.pack(fill="x")
+        ttk.Label(sweep_type_row, text="Measurement:").pack(side="left")
+        st_cb = ttk.Combobox(sweep_type_row, values=["iv", "vi"], width=4,
+                             state="readonly")
+        st_cb.set(str(step.get('sweep_type', 'iv')))
+        st_cb.pack(side="left", padx=3)
+
+        # --- loop mode ---
+        modef = ttk.LabelFrame(dlg, text="Loop mode", padding=5)
+        modef.pack(fill="x", padx=10, pady=4)
+        mode_var = tk.StringVar(value=str(step.get('mode', 'none')))
+        for val, txt in (("none", "Bias only"), ("gate1", "Gate 1"),
+                         ("gate2", "Gate 2"), ("dual", "Dual 2D"),
+                         ("movement", "Movement")):
+            ttk.Radiobutton(modef, text=txt, variable=mode_var,
+                            value=val).pack(side="left", padx=6)
+
+        # --- gates ---
+        gatef = ttk.LabelFrame(dlg, text="Gates (blank = GUI value; loop "
+                                         "modes use start/end/step, held gate "
+                                         "uses target)", padding=5)
+        gatef.pack(fill="x", padx=10, pady=4)
+        for gi, key in ((1, 'g1'), (2, 'g2')):
+            row = ttk.Frame(gatef)
+            row.pack(fill="x", pady=1)
+            ttk.Label(row, text=f"Gate {gi}:", width=7).pack(side="left")
+            for lbl, k, w in (("Start", 'start', 7), ("End", 'end', 7),
+                              ("Step", 'step', 6), ("Compl.", 'compliance', 7),
+                              ("NPLC", 'nplc', 5), ("Target", 'target', 7)):
+                ttk.Label(row, text=lbl).pack(side="left", padx=(8, 0))
+                ent = ttk.Entry(row, width=w)
+                ent.insert(0, get_val(key, k))
+                ent.pack(side="left", padx=2)
+                entries[(key, k)] = ent
+
+        # --- shared loop parameters ---
+        loopf = ttk.LabelFrame(dlg, text="Loop parameters (blank = GUI value)",
+                               padding=5)
+        loopf.pack(fill="x", padx=10, pady=4)
+        lrow = ttk.Frame(loopf)
+        lrow.pack(fill="x")
+        for lbl, k, w in (("Settle (s):", 'settle', 6),
+                          ("Ramp step (mV):", 'loop_ramp_step', 6),
+                          ("Ramp delay (s):", 'loop_ramp_delay', 6),
+                          ("Points (movement):", 'points', 5)):
+            ttk.Label(lrow, text=lbl).pack(side="left")
+            ent = ttk.Entry(lrow, width=w)
+            ent.insert(0, get_val(k))
+            ent.pack(side="left", padx=(3, 14))
+            entries[(k, None)] = ent
+        ttk.Label(lrow, text="Dual outer:").pack(side="left")
+        outer_cb = ttk.Combobox(lrow, values=["", "1", "2"], width=3,
+                                state="readonly")
+        outer_cb.set("" if step.get('dual_outer') is None
+                     else str(step['dual_outer']))
+        outer_cb.pack(side="left", padx=3)
+
+        # --- flags + save location ---
+        optf = ttk.LabelFrame(dlg, text="Options (blank = GUI value)", padding=5)
+        optf.pack(fill="x", padx=10, pady=4)
+        orow1 = ttk.Frame(optf)
+        orow1.pack(fill="x")
+        for lbl, k in (("Held readback", 'held_readback'),
+                       ("Return gates", 'return_gates')):
+            flag_row(orow1, lbl + ":", k)
+        orow2 = ttk.Frame(optf)
+        orow2.pack(fill="x", pady=(4, 0))
+        frow(orow2, "Record gates (e.g. 1,2):", 'record_gates', width=6)
+        frow(orow2, "Save subfolder:", 'save_subdir', width=14)
+        frow(orow2, "File prefix:", 'prefix', width=10)
+
+        status = ttk.Label(dlg, text="", foreground=COLORS["abort"])
+        status.pack(anchor="w", padx=10)
+
+        def read_float(key, sub):
+            txt = entries[(key, sub)].get().strip()
+            if txt == '':
+                return None  # inherit the GUI value
+            return float(txt)  # ValueError -> caught below
+
+        def collect():
+            new = {}
+            if entries[('name', None)].get().strip():
+                new['name'] = entries[('name', None)].get().strip()
+            new['type'] = type_cb.get()
+            try:
+                rep = entries[('repeat', None)].get().strip()
+                new['repeat'] = max(1, int(float(rep))) if rep else 1
+                if new['type'] == 'wait':
+                    secs = read_float('seconds', None)
+                    if secs is None:
+                        raise ValueError("'seconds' is required for a wait step")
+                    new['seconds'] = secs
+                    return new
+                bias = {}
+                for k in ('sp1', 'sp2', 'step', 'delay', 'compliance'):
+                    v = read_float('bias', k)
+                    if v is not None:
+                        bias[k] = v
+                if bias:
+                    new['bias'] = bias
+                new['mode'] = mode_var.get()
+                if st_cb.get() != 'iv':
+                    new['sweep_type'] = st_cb.get()
+                gates = {}
+                for key in ('g1', 'g2'):
+                    g = {}
+                    for k in ('start', 'end', 'step', 'compliance', 'nplc',
+                              'target'):
+                        v = read_float(key, k)
+                        if v is not None:
+                            g[k] = v
+                    if g:
+                        gates[key] = g
+                if gates:
+                    new['gates'] = gates
+                for k in ('settle', 'loop_ramp_step', 'loop_ramp_delay',
+                          'points'):
+                    v = read_float(k, None)
+                    if v is not None:
+                        new[k] = v
+                if outer_cb.get():
+                    new['dual_outer'] = outer_cb.get()
+                for k, cb in combos.items():
+                    if cb.get():
+                        new[k] = (cb.get() == 'on')
+                rg = entries[('record_gates', None)].get().strip()
+                if rg:
+                    new['record_gates'] = [int(x) for x in rg.split(',')
+                                           if x.strip().isdigit()]
+                sub = entries[('save_subdir', None)].get().strip()
+                if sub:
+                    new['save_subdir'] = sub
+                pfx = entries[('prefix', None)].get().strip()
+                if pfx:
+                    new['prefix'] = pfx
+                return new
+            except ValueError:
+                status.config(text="All numeric fields must be numbers "
+                                   "(or blank to inherit the GUI value)")
+                return None
+
+        result = {}
+
+        def on_ok():
+            data = collect()
+            if data is not None:
+                result.update(data)
+                dlg.destroy()
+
+        btns = ttk.Frame(dlg)
+        btns.pack(fill="x", padx=10, pady=10)
+        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(
+            side="right", padx=4)
+        ttk.Button(btns, text="OK", command=on_ok).pack(side="right", padx=4)
+        dlg.wait_window()
+        return result or None
+
+    def run_sequence(self):
+        if not self._sequence_steps:
+            messagebox.showerror("Error", "No sequence loaded (Load sequence...)")
+            return
+        if not self.bias_inst:
+            messagebox.showerror("Error", "Bias instrument not connected "
+                                          "(must be Keithley 2450)")
+            return
+        try:
+            self._collect_sweep_params()  # validate the GUI defaults early
+        except ValueError as e:
+            messagebox.showerror("Error", f"Fix the Sweep setup first ({e})")
+            return
+        if not messagebox.askyesno(
+                "Run sequence",
+                f"Run {len(self._sequence_steps)} step(s)?\n"
+                "ABORT stops the current sweep and the whole sequence."):
+            return
+        self._seq_abort = False
+        self.set_busy()
+        self.btn_seq_run.config(state="disabled")
+        threading.Thread(target=self._run_sequence_thread,
+                         args=(list(self._sequence_steps),), daemon=True).start()
+
+    def _run_sequence_thread(self, steps):
+        """Run every sequence step on this worker thread.
+
+        Each sweep step reuses _run_sweep_thread via _collect_sweep_params
+        (GUI values as defaults, step values as overrides), so every safety
+        feature (slow gate ramps, compliances) applies
+        exactly as in a manual sweep. _run_sweep_thread CLEARS stop_event
+        during its return-to-zero ramps, so the sequence-level abort intent
+        is tracked separately in _seq_abort.
+        """
+        try:
+            n_steps = len(steps)
+            for si, step in enumerate(steps):
+                if self._seq_abort or self.stop_event.is_set():
+                    break
+                name = str(step.get('name', f'step {si + 1}'))
+                reps = max(1, int(step.get('repeat', 1)))
+                stype = str(step.get('type', 'sweep'))
+                if stype == 'wait':
+                    secs = float(step.get('seconds', 0))
+                    self.log(f"[Sequence {si + 1}/{n_steps}] '{name}': "
+                             f"waiting {secs:g} s")
+                    end_t = time.time() + secs
+                    while time.time() < end_t and not self._seq_abort:
+                        time.sleep(min(0.5, max(0.0, end_t - time.time())))
+                    continue
+                for rep in range(1, reps + 1):
+                    if self._seq_abort or self.stop_event.is_set():
+                        break
+                    suffix = f" [{rep}/{reps}]" if reps > 1 else ""
+                    self._progress(f"Sequence {si + 1}/{n_steps}{suffix}: {name}")
+                    self.log(f"[Sequence {si + 1}/{n_steps}] '{name}'{suffix}")
+                    try:
+                        params = self._collect_sweep_params(step)
+                    except ValueError as e:
+                        self.log(f"Sequence step '{name}' invalid: {e} "
+                                 "— sequence stopped")
+                        self._progress(f"Error: {e}")
+                        return
+                    self._run_sweep_thread(params)
+            if self._seq_abort or self.stop_event.is_set():
+                self.log("Sequence aborted")
+                self._progress("Sequence aborted")
+            else:
+                self.log("Sequence complete!")
+                self._progress("Sequence complete")
+        except Exception as e:
+            self.log(f"Sequence error: {e}")
+            self._progress(f"Error: {e}")
+            err_msg = str(e)
+            self.root.after(0, lambda: messagebox.showerror(
+                "Sequence Error", err_msg))
+        finally:
+            self._seq_abort = False
+            self.stop_event.clear()
+            self.root.after(0, lambda: self.btn_seq_run.config(state="normal"))
 
     def _run_single_bias_sweep(self, p):
         """Configure + run one hysteresis sweep on the Keithley bias. Returns arrays."""
@@ -1326,9 +2590,9 @@ class IVVISweeperImproved:
             for i, pt in enumerate(points):
                 if self.stop_event.is_set():
                     break
-                prev = points[i - 1] if i > 0 else None
 
                 if i > 0:
+                    prev = points[i - 1] if i > 0 else None
                     if mode == "movement":
                         self.log(f"Moving gates -> G1={pt[0]} V, G2={pt[1]} V ...")
                         self._ramp_gates_together(pt, p['loop_ramp_step'],
@@ -1356,6 +2620,55 @@ class IVVISweeperImproved:
 
                 measured, sourced, times = self._run_single_bias_sweep(p)
 
+                # single-gate loops: optionally read the held gate's ACTUAL
+                # voltage once per sweep (its programmed target is already
+                # recorded as a constant column)
+                readback_val = None
+                held_gi = {"gate1": 2, "gate2": 1}.get(mode)
+                if p.get('held_readback') and held_gi is not None:
+                    ch = self.gates[held_gi - 1]
+                    if ch.inst is None:
+                        self.log(f"Note: Gate {held_gi} not connected — "
+                                 "no readback column")
+                    elif not ch.output_on():
+                        # measuring with the output OFF would record a
+                        # meaningless ~0 V / floating reading
+                        self.log(f"Note: Gate {held_gi} output is OFF — "
+                                 "no readback column")
+                    else:
+                        readback_val = ch.measure_voltage()
+                        if readback_val is not None:
+                            self.log(f"Gate {held_gi} voltage: "
+                                     f"{readback_val:.4f} V")
+                        else:
+                            self.log(f"Note: Gate {held_gi} readback failed "
+                                     "— no readback column")
+
+                # plain sweeps: document the manually-set gate voltages. The
+                # sweep never drives the gates — one true voltage measurement
+                # per recorded gate, post-sweep, only when connected + output
+                # on. The recorded value goes into Gate{n}Voltage(V).
+                gate_readings = {}
+                if mode == "none" and p.get('record_gates'):
+                    for gi in p['record_gates']:
+                        ch = self.gates[gi - 1]
+                        if ch.inst is None:
+                            self.log(f"Note: Gate {gi} not connected — "
+                                     "no voltage column")
+                        elif not ch.output_on():
+                            # measuring with the output OFF would record a
+                            # meaningless ~0 V / floating reading
+                            self.log(f"Note: Gate {gi} output is OFF — "
+                                     "no voltage column")
+                        else:
+                            v = ch.measure_voltage()
+                            if v is None:
+                                self.log(f"Note: Gate {gi} voltage read "
+                                         "failed — no voltage column")
+                            else:
+                                gate_readings[gi] = v
+                                self.log(f"Gate {gi} voltage: {v:.4f} V")
+
                 # sequential file number within the save folder (pymeasure-style:
                 # IV_000, IV_001, ... continuing past existing files)
                 num = next_file_number(p['save_dir'], sweep_type)
@@ -1365,11 +2678,12 @@ class IVVISweeperImproved:
                     gate_str += f"_G1_{vg1:.3f}V"
                 if vg2 is not None:
                     gate_str += f"_G2_{vg2:.3f}V"
+                pfx = f"_{p['prefix']}" if p.get('prefix') else ""
                 if sweep_type == "iv":
-                    name = f"IV_{num:03d}{gate_str}_Sp1_{p['sp1']}mV_Sp2_{p['sp2']}mV"
+                    name = f"IV_{num:03d}{pfx}{gate_str}_Sp1_{p['sp1']}mV_Sp2_{p['sp2']}mV"
                     header, x, y = "Voltage(V),Current(A),Time(s)", sourced, measured
                 else:
-                    name = f"VI_{num:03d}{gate_str}_Sp1_{p['sp1']}A_Sp2_{p['sp2']}A"
+                    name = f"VI_{num:03d}{pfx}{gate_str}_Sp1_{p['sp1']}A_Sp2_{p['sp2']}A"
                     header, x, y = "Current(A),Voltage(V),Time(s)", sourced, measured
 
                 # gate voltages recorded as extra columns so each row is self-describing
@@ -1380,25 +2694,42 @@ class IVVISweeperImproved:
                 if vg2 is not None:
                     header += ",Gate2Voltage(V)"
                     cols.append(np.full(x.size, vg2))
+                # plain sweeps: manually-set gate voltages (true measurement
+                # taken once, after the sweep)
+                if gate_readings.get(1) is not None:
+                    header += ",Gate1Voltage(V)"
+                    cols.append(np.full(x.size, gate_readings[1]))
+                if gate_readings.get(2) is not None:
+                    header += ",Gate2Voltage(V)"
+                    cols.append(np.full(x.size, gate_readings[2]))
+                if readback_val is not None:
+                    header += f",Gate{held_gi}Readback(V)"
+                    cols.append(np.full(x.size, readback_val))
 
                 csv_path = os.path.join(p['save_dir'], name + ".csv")
                 np.savetxt(csv_path, np.vstack(cols).T, delimiter=',', header=header)
                 self.log(f"Saved: {name}.csv")
 
-            # always return the gates to 0 V slowly after the measurement.
-            # Exception: gates applied for a single sweep stay at their manual
-            # target (they are under manual control).
+            # After a gate loop the gates are returned to 0 V ONLY when the
+            # user checked 'Return gates to 0 V after loop'. Single-sweep
+            # gate targets always stay (they are manual control).
             if gate_loop and involved:
-                if not self.stop_event.is_set():
-                    self.log("Ramping gates back to 0 V ...")
-                self.stop_event.clear()
-                if mode == "movement":
-                    self._ramp_gates_together((0.0, 0.0), p['loop_ramp_step'],
-                                              p['loop_ramp_delay'])
+                if p.get('return_gates'):
+                    if not self.stop_event.is_set():
+                        self.log("Ramping gates back to 0 V ...")
+                    self.stop_event.clear()
+                    if mode == "movement":
+                        self._ramp_gates_together((0.0, 0.0), p['loop_ramp_step'],
+                                                  p['loop_ramp_delay'])
+                    else:
+                        for gi in involved:
+                            self.gates[gi - 1].ramp_to(0.0, p['loop_ramp_step'],
+                                                       p['loop_ramp_delay'])
                 else:
-                    for gi in involved:
-                        self.gates[gi - 1].ramp_to(0.0, p['loop_ramp_step'],
-                                                   p['loop_ramp_delay'])
+                    desc = ", ".join(f"Gate {gi} at {points[-1][gi - 1]} V"
+                                     for gi in involved)
+                    self.log(f"Gate loop done — left {desc} "
+                             "(return-to-0 not selected)")
             elif involved:
                 desc = ", ".join(f"Gate {gi} at {points[-1][gi - 1]} V"
                                  for gi in involved)
@@ -1415,12 +2746,52 @@ class IVVISweeperImproved:
         except Exception as e:
             self.log(f"Sweep error: {e}")
             self._progress(f"Error: {e}")
-            self.root.after(0, lambda: messagebox.showerror("Sweep Error", str(e)))
+            # capture the message now: the except variable is deleted when
+            # the block exits, so a deferred lambda would raise NameError
+            err_msg = str(e)
+            self.root.after(0, lambda: messagebox.showerror("Sweep Error", err_msg))
         finally:
             self.root.after(0, lambda: self.btn_run.config(state="normal"))
             self.root.after(0, lambda: self.btn_abort.config(state="disabled"))
             for ch in self.gates:
                 self.root.after(0, lambda ch=ch: ch.btn_ramp.config(state="normal"))
+
+    def apply_theme(self, theme):
+        """Switch the palette LIVE: ttk widgets follow _setup_style instantly;
+        the plain tk widgets whose colors were baked at creation (tab
+        canvases, log text, RUN/ABORT, header labels, status chips) are
+        re-configured here. No window restart needed."""
+        global COLORS
+        self.theme = theme
+        COLORS = palette_for(theme)
+        self.root.configure(bg=COLORS["background"])
+        self._setup_style()  # restyles every ttk widget in place
+        self.lbl_title.config(foreground=COLORS["accent"])
+        self.lbl_subtitle.config(foreground=COLORS["muted_text"])
+        self.btn_theme.config(text=f"Theme: {theme.capitalize()}")
+        self.log_text.config(bg=COLORS["log_background"],
+                             fg=COLORS["log_text"],
+                             insertbackground=COLORS["log_cursor"],
+                             selectbackground=COLORS["log_selection"])
+        for cv in self._tab_canvases:
+            cv.config(bg=COLORS["canvas"])
+        self.btn_run.config(bg=COLORS["run"],
+                            activebackground=COLORS["run_hover"])
+        self.btn_seq_run.config(bg=COLORS["run"],
+                                activebackground=COLORS["run_hover"])
+        self.btn_abort.config(bg=COLORS["abort"],
+                              activebackground=COLORS["abort_hover"])
+        # status chips repaint from their current instrument state
+        self.update_bias_status()
+        for ch in self.gates:
+            ch.update_status()
+
+    def toggle_theme(self):
+        """Switch light/dark theme instantly; saved to instrument_overrides.json."""
+        new_theme = "dark" if self.theme == "light" else "light"
+        save_theme_setting(new_theme)
+        self.apply_theme(new_theme)
+        self.log(f"Theme switched to {new_theme}")
 
     def cleanup(self):
         self.stop_event.set()
@@ -1431,12 +2802,22 @@ class IVVISweeperImproved:
 
 def main():
     root = tk.Tk()
-    root.geometry("1050x1000")
+    # Compact layout for a 14-inch laptop: honor available screen space.
+    # Vertical scrollbars keep every option accessible at higher scaling.
+    screen_w, screen_h = root.winfo_screenwidth(), root.winfo_screenheight()
+    width = min(1280, max(900, screen_w - 80))
+    height = min(680, max(520, screen_h - 95))
+    root.geometry(f"{width}x{height}")
+    root.minsize(min(760, width), min(520, height))
     app = IVVISweeperImproved(root)
 
     def on_closing():
-        app.cleanup()
-        root.destroy()
+        try:
+            app.cleanup()  # stop threads, close connections
+        except Exception:
+            pass
+        finally:
+            root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_closing)
     root.mainloop()
@@ -1444,16 +2825,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-
-
-
-
-
-
-
-
-
-
