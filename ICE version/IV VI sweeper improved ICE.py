@@ -593,7 +593,9 @@ class GateChannel:
         elif self.kind == "k2604b":
             self.inst.instrument.write(f"{self.inst.label}.source.levelv = {level}")
         elif self.kind == "yoko7651":
-            self.inst.source_voltage = level
+            # SA: level + matching range in one instrument-side command
+            # (plain S writes clamp at 1.2x the current range)
+            self.inst.set_level_auto_range(level)
         else:  # gs200
             self.inst.source_level = level
 
