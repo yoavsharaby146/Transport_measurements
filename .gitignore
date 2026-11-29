@@ -50,5 +50,9 @@ Thumbs.db
 *_local.py
 *.local.json
 
+# Machine-specific instrument overrides (theme, safety limits, addresses);
+# regenerated per computer by config_prelaunch.py — never commit
+instrument_overrides.json
+
 # Cline local rules (untracked, persist across branches)
 .clinerules/
