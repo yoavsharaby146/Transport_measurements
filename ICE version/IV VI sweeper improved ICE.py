@@ -694,8 +694,35 @@ class GateChannel:
             self.inst.configure_voltage_source(voltage=level,
                                                current_limit=compliance)
         elif self.kind == "yoko7651":
-            self.inst.apply_voltage(max_voltage=pick_v_range(max_abs_v),
-                                    compliance_current=compliance)
+            # SAFETY (7651): F/R/LA writes are only guaranteed safe with the
+            # output OFF. With the output ON, a range write smaller than the
+            # live level clamps/rescales the output instantly (jump to ~0),
+            # and when the level readback fails we cannot prove ANY range is
+            # safe — so with the output ON only a range that provably GROWS
+            # is written, and nothing at all is written when the readbacks
+            # fail (a refused ramp is safe, a clamped output is not).
+            on = False
+            try:
+                on = self.output_on()
+            except Exception:
+                on = True  # output state unknown: assume ON, be conservative
+            if on:
+                try:
+                    self.inst.compliance_current = compliance
+                except Exception as e:
+                    self.app.log(f"Gate {self.index}: 7651 compliance not "
+                                 f"changed (output ON): {e}")
+                try:
+                    cur = float(self.inst.source_voltage_range)
+                    new_range = pick_v_range(max_abs_v)
+                    if new_range > cur:
+                        self.inst.source_voltage_range = new_range
+                except Exception as e:
+                    self.app.log(f"Gate {self.index}: 7651 range not changed "
+                                 f"(readback failed, output ON): {e}")
+            else:
+                self.inst.apply_voltage(max_voltage=pick_v_range(max_abs_v),
+                                        compliance_current=compliance)
         else:  # gs200
             # SAFETY: the level is NEVER forced to 0 here — that was an
             # instantaneous, dangerous jump for a biased device. The GS200
@@ -847,7 +874,11 @@ class GateChannel:
         def worker():
             try:
                 if not ch.output_on():
-                    ch.set_level(ch.read_level() or 0.0)
+                    # write the CURRENT level (never 0) before enabling, so
+                    # a failed level readback can never jump the gate
+                    lvl = ch.read_level()
+                    if lvl is not None:
+                        ch.set_level(lvl)
                     ch.enable(True)
                 self.app.log(f"Ramping Gate {ch.index} to {target} V ...")
                 ch.ramp_to(target, step_v, delay)
@@ -3402,9 +3433,11 @@ slowly; ABORT stops the current sweep and the whole sequence.
                 for gi in involved:
                     ch = self.gates[gi - 1]
                     if not ch.output_on():
-                        # write the CURRENT level (not 0) before enabling, so
-                        # a misread output state can never jump the gate
-                        ch.set_level(ch.read_level() or 0.0)
+                        # write the CURRENT level (never 0) before enabling,
+                        # so a failed level readback can never jump the gate
+                        lvl = ch.read_level()
+                        if lvl is not None:
+                            ch.set_level(lvl)
                         ch.enable(True)
                         time.sleep(0.2)
 
