@@ -560,9 +560,21 @@ class GateChannel:
         try:
             live = abs(float(self.read_level()))
         except Exception:
-            live = 0.0
-        if live > max_abs_v:
+            live = None
+        if live is not None and live > max_abs_v:
             max_abs_v = live
+        if live is None and self.kind in ("yoko7651", "gs200"):
+            # Level readback failed: never shrink a Yokogawa range on a
+            # guess — a range smaller than the live output clamps/rescales
+            # the output immediately (looks like an instant jump to 0).
+            # Keep at least the instrument's current range instead.
+            try:
+                cur = (self.inst.source_voltage_range if self.kind == "yoko7651"
+                       else float(self.inst.source_range))
+                if cur > max_abs_v:
+                    max_abs_v = cur
+            except Exception:
+                pass
 
         if self.kind == "keithley":
             # measurement range must cover the compliance, otherwise the
@@ -2565,7 +2577,9 @@ the whole sequence.
                 for gi in involved:
                     ch = self.gates[gi - 1]
                     if not ch.output_on():
-                        ch.set_level(0.0)
+                        # write the CURRENT level (not 0) before enabling, so
+                        # a misread output state can never jump the gate
+                        ch.set_level(ch.read_level() or 0.0)
                         ch.enable(True)
                         time.sleep(0.2)
 
