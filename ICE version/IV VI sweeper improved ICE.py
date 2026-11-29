@@ -696,35 +696,56 @@ class GateChannel:
             self.inst.configure_voltage_source(voltage=level,
                                                current_limit=compliance)
         elif self.kind == "yoko7651":
-            # SAFETY (7651): F/R/LA writes are only guaranteed safe with the
-            # output OFF. With the output ON, a range write smaller than the
-            # live level clamps/rescales the output instantly (jump to ~0),
-            # and when the level readback fails we cannot prove ANY range is
-            # safe — so with the output ON only a range that provably GROWS
-            # is written, and nothing at all is written when the readbacks
-            # fail (a refused ramp is safe, a clamped output is not).
-            on = False
+            # The 7651 cannot change its range while the output is ON — not
+            # with the R command and not even with SA (SA data is simply
+            # clamped to 1.2x the current range: a ramp to 0.2 V while on
+            # the 100 mV range stops at 0.12 V). Growing the range therefore
+            # uses the standard O0 -> F/R/LA -> O1 sequence: the S data
+            # setting is RETAINED across O0, so the output resumes at the
+            # same level — no voltage jump, only a brief high-impedance
+            # moment on the gate.
+            new_range = pick_v_range(max_abs_v)
             try:
-                on = self.output_on()
+                cur = float(self.inst.source_voltage_range)
             except Exception:
-                on = True  # output state unknown: assume ON, be conservative
-            if on:
+                cur = None
+            try:
+                was_on = self.output_on()
+            except Exception:
+                was_on = None
+            if cur is not None and new_range <= cur:
+                # current range already covers the target: compliance only
                 try:
                     self.inst.compliance_current = compliance
                 except Exception as e:
                     self.app.log(f"Gate {self.index}: 7651 compliance not "
                                  f"changed (output ON): {e}")
+            elif was_on and (live is not None or cur is not None):
+                # output ON: O0 / reconfigure / O1 dance. Safe because either
+                # live is known (max_abs_v >= live) or cur is known
+                # (new_range > cur >= live level).
+                on_again = False
                 try:
-                    cur = float(self.inst.source_voltage_range)
-                    new_range = pick_v_range(max_abs_v)
-                    if new_range > cur:
-                        self.inst.source_voltage_range = new_range
+                    self.inst.disable_source()      # O0 — level retained
+                    self.inst.apply_voltage(max_voltage=new_range,
+                                            compliance_current=compliance)
+                    self.inst.enable_source()       # O1 — same level resumes
+                    on_again = True
                 except Exception as e:
-                    self.app.log(f"Gate {self.index}: 7651 range not changed "
-                                 f"(readback failed, output ON): {e}")
-            else:
-                self.inst.apply_voltage(max_voltage=pick_v_range(max_abs_v),
+                    self.app.log(f"Gate {self.index}: 7651 range change "
+                                 f"failed: {e}")
+                finally:
+                    if not on_again:
+                        try:
+                            self.inst.enable_source()  # never leave it off
+                        except Exception:
+                            pass
+            elif was_on is False:  # output OFF: plain reconfigure
+                self.inst.apply_voltage(max_voltage=new_range,
                                         compliance_current=compliance)
+            else:
+                self.app.log(f"Gate {self.index}: 7651 range not changed — "
+                             "level and range readback both failed")
         else:  # gs200
             # SAFETY: the level is NEVER forced to 0 here — that was an
             # instantaneous, dangerous jump for a biased device. The GS200
