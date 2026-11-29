@@ -292,12 +292,10 @@ class Yokogawa7651(SCPIUnknownMixin, Instrument):
         for i, level in enumerate(levels):
             if i > 0:
                 sleep(time_step)
-            # SA command: sets the data AND selects the matching range in one
-            # instrument-side step (manual 6.3 (3), same as the working
-            # Yokogawa7651_GUI). A plain S write is clamped to 1.2x the
-            # CURRENT range, so a ramp that crosses into a larger range
-            # silently stops at ~1.2x the old range.
-            self.set_level_auto_range(float(level))
+            if mode == 'voltage':
+                self.source_voltage = float(level)
+            else:
+                self.source_current = float(level)
             if callback is not None:
                 if callback(time.time() - start, float(level)):
                     log.info("Ramp aborted by callback at level %g", level)

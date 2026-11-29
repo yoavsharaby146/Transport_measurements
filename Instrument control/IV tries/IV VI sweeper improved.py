@@ -492,9 +492,7 @@ class GateChannel:
         elif self.kind == "k2604b":
             self.inst.instrument.write(f"{self.inst.label}.source.levelv = {level}")
         elif self.kind == "yoko7651":
-            # SA: level + matching range in one instrument-side command
-            # (plain S writes clamp at 1.2x the current range)
-            self.inst.set_level_auto_range(level)
+            self.inst.source_voltage = level
         else:  # gs200
             self.inst.source_level = level
 
@@ -595,56 +593,47 @@ class GateChannel:
             self.inst.configure_voltage_source(voltage=level,
                                                current_limit=compliance)
         elif self.kind == "yoko7651":
-            # The 7651 cannot change its range while the output is ON — not
-            # with the R command and not even with SA (SA data is simply
-            # clamped to 1.2x the current range: a ramp to 0.2 V while on
-            # the 100 mV range stops at 0.12 V). Growing the range therefore
-            # uses the standard O0 -> F/R/LA -> O1 sequence: the S data
-            # setting is RETAINED across O0, so the output resumes at the
-            # same level — no voltage jump, only a brief high-impedance
-            # moment on the gate.
+            # The R command takes effect immediately, even with the output
+            # ON (the pre-fix versions relied on this) — but a range SMALLER
+            # than the live level clamps the output instantly (the old
+            # ramp-to-0 jump). The F (mode) write is only accepted with the
+            # output OFF and ZEROES the output data — never send it while
+            # the output is on (that was the jump-back-to-0), and never
+            # toggle the output for a range change (the gate must not pass
+            # through 0 / float). So with the output ON: LA + a range that
+            # provably covers the live level — output driven the whole
+            # time. With the output OFF: plain apply_voltage.
             new_range = pick_v_range(max_abs_v)
-            try:
-                cur = float(self.inst.source_voltage_range)
-            except Exception:
-                cur = None
+            was_on = None
             try:
                 was_on = self.output_on()
             except Exception:
-                was_on = None
-            if cur is not None and new_range <= cur:
-                # current range already covers the target: compliance only
+                pass
+            if was_on is False:
+                self.inst.apply_voltage(max_voltage=new_range,
+                                        compliance_current=compliance)
+            else:
+                # output ON or unknown: pick a range that can never clamp
+                if live is not None:
+                    safe_range = new_range          # live already folded in
+                else:
+                    try:
+                        cur = float(self.inst.source_voltage_range)
+                        # the current range always covers the live level
+                        safe_range = pick_v_range(max(max_abs_v, cur))
+                    except Exception:
+                        # nothing readable: the 30 V range covers any level
+                        safe_range = V_RANGES[-1]
                 try:
                     self.inst.compliance_current = compliance
                 except Exception as e:
                     self.app.log(f"Gate {self.index}: 7651 compliance not "
                                  f"changed (output ON): {e}")
-            elif was_on and (live is not None or cur is not None):
-                # output ON: O0 / reconfigure / O1 dance. Safe because either
-                # live is known (max_abs_v >= live) or cur is known
-                # (new_range > cur >= live level).
-                on_again = False
                 try:
-                    self.inst.disable_source()      # O0 — level retained
-                    self.inst.apply_voltage(max_voltage=new_range,
-                                            compliance_current=compliance)
-                    self.inst.enable_source()       # O1 — same level resumes
-                    on_again = True
+                    self.inst.source_voltage_range = safe_range
                 except Exception as e:
-                    self.app.log(f"Gate {self.index}: 7651 range change "
-                                 f"failed: {e}")
-                finally:
-                    if not on_again:
-                        try:
-                            self.inst.enable_source()  # never leave it off
-                        except Exception:
-                            pass
-            elif was_on is False:  # output OFF: plain reconfigure
-                self.inst.apply_voltage(max_voltage=new_range,
-                                        compliance_current=compliance)
-            else:
-                self.app.log(f"Gate {self.index}: 7651 range not changed — "
-                             "level and range readback both failed")
+                    self.app.log(f"Gate {self.index}: 7651 range not changed "
+                                 f"(output ON): {e}")
         else:  # gs200
             # SAFETY: the level is NEVER forced to 0 here — that was an
             # instantaneous, dangerous jump for a biased device. The GS200
