@@ -377,10 +377,10 @@ class GateChannel:
         self.ent_step = ttk.Entry(cfg2, width=7)
         self.ent_step.insert(0, p[f'g{self.index}_step'])
         self.ent_step.pack(side="left", padx=3)
-        ttk.Label(cfg2, text="Rate (V/s):").pack(side="left", padx=(12, 0))
-        self.ent_rate = ttk.Entry(cfg2, width=7)
-        self.ent_rate.insert(0, p[f'g{self.index}_rate'])
-        self.ent_rate.pack(side="left", padx=3)
+        ttk.Label(cfg2, text="Delay (s):").pack(side="left", padx=(12, 0))
+        self.ent_delay = ttk.Entry(cfg2, width=7)
+        self.ent_delay.insert(0, p[f'g{self.index}_delay'])
+        self.ent_delay.pack(side="left", padx=3)
 
         btns = ttk.Frame(box)
         btns.pack(fill="x", pady=(6, 0))
@@ -712,14 +712,13 @@ class GateChannel:
                      + (f", NPLC={nplc}" if self.kind == "keithley" else "") + ")")
 
     def ramp_params(self):
-        """Parse step (mV) + rate (V/s) into (step_V, delay_s). Raises ValueError."""
+        """Parse step (mV) + delay (s) into (step_V, delay_s). Raises ValueError."""
         step_v = abs(float(self.ent_step.get())) / 1000.0
-        rate = float(self.ent_rate.get())
-        if rate <= 0:
-            raise ValueError("gate ramp rate must be > 0")
+        delay = float(self.ent_delay.get())
         if step_v <= 0:
             raise ValueError("gate ramp step must be > 0")
-        delay = step_v / rate
+        if delay < 0:
+            raise ValueError("gate ramp delay must be >= 0")
         return step_v, delay
 
     def apply_config(self):
@@ -818,7 +817,7 @@ class GateChannel:
         self.app.saved_params.update({
             f'g{self.index}_target': self.ent_target.get(),
             f'g{self.index}_step': self.ent_step.get(),
-            f'g{self.index}_rate': self.ent_rate.get(),
+            f'g{self.index}_delay': self.ent_delay.get(),
             f'g{self.index}_compliance': self.ent_compliance.get(),
             f'g{self.index}_nplc': self.ent_nplc.get()})
 
@@ -1246,7 +1245,7 @@ class IVVISweeperImproved:
         for i in (1, 2):
             self.saved_params.update({
                 f'g{i}_compliance': "1e-3", f'g{i}_nplc': "1",
-                f'g{i}_target': "0", f'g{i}_step': "10", f'g{i}_rate': "0.2",
+                f'g{i}_target': "0", f'g{i}_step': "10", f'g{i}_delay': "0.05",
             })
 
         self._tab_canvases = []  # tk canvases need manual recolor on theme switch
@@ -2662,7 +2661,7 @@ are recorded as extra columns.
 2. GATE SOURCES (Instruments tab)
 ---------------------------------
 Each gate card: compliance, NPLC (2450 only), manual ramp target/step/
-rate, "Ramp Gate", "Configure Source", "Measure Once". The plain sweep
+delay, "Ramp Gate", "Configure Source", "Measure Once". The plain sweep
 never drives the gates — control them here.
 
 3. FIELD & TEMPERATURE (Instruments tab)
