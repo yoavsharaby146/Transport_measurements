@@ -420,6 +420,23 @@ class InteractivePlotter:
         # --- MARGIN PERSISTENCE (saves toolbar adjustments across Update Plot) ---
         self._plot_initialized = False
 
+        # --- VIEW PERSISTENCE (toolbar zoom/pan survives Update Plot) ---
+        # _view_end   = limits at the END of the last plot (baseline for
+        #               detecting a user zoom/pan since then)
+        # _view_saved = the user's zoomed view to restore after a rebuild,
+        #               sticky until cleared (plot-type change / range-field
+        #               edit / Reset Ranges); without the stickiness the zoom
+        #               would be lost again on the SECOND toggle after a
+        #               restore.
+        # _view_fields= range-field strings at the end of the last plot; a
+        #               later change means the user edited X/Y ranges, so
+        #               the fields take over and the zoom is dropped.
+        self._view_end = None      # [(xlim, ylim, xscale, yscale), ...]
+        self._view_saved = None    # same layout, or None = autoscale/fields
+        self._view_fields = None   # (x_min, x_max, y_min, y_max, y2_..., x2_...)
+        self._view_axes = []       # axes_list the snapshots came from
+        self._view_ptype = None    # plot type the snapshots belong to
+
         # --- CONTROL PANE WIDTH (fit pane to natural content width once) ---
         self._control_pane_fitted = False
 
@@ -3437,6 +3454,18 @@ class InteractivePlotter:
         step = len(x) // max_pts
         return x[::step], y[::step]
 
+    def _view_range_fields(self):
+        """String snapshot of the axis-range fields (change detection).
+
+        Editing a range field after a toolbar zoom hands axis control back
+        to the fields (the remembered zoom is dropped), so a typed range
+        always applies when the user actually edits it.
+        """
+        return tuple(v.get() for v in (self.v_x_min, self.v_x_max,
+                                       self.v_y_min, self.v_y_max,
+                                       self.v_y2_min, self.v_y2_max,
+                                       self.v_x2_min, self.v_x2_max))
+
     def _do_update_plot(self):
         self._replot_after_id = None
         sel_ds = self.get_selected_datasets()
@@ -3466,7 +3495,30 @@ class InteractivePlotter:
             }
         except Exception:
             pass
-        
+
+        # --- VIEW STATE: keep toolbar zoom/pan alive across Update Plot ---
+        # If the live limits differ from _view_end (the baseline recorded at
+        # the end of the previous plot), the user zoomed/panned since ->
+        # remember that view. _view_saved is STICKY: once zoomed, every later
+        # rebuild restores it — INCLUDING over X/Y range fields set before the
+        # zoom (most recent intent wins). Editing a range field after zooming
+        # (fields snapshot changed) drops the zoom and hands control back to
+        # the fields. Plot type / axes-layout change also clears it.
+        try:
+            _old_axes = list(getattr(self, '_view_axes', None) or [self.ax])
+            _cur = [(a.get_xlim(), a.get_ylim(), a.get_xscale(), a.get_yscale())
+                    for a in _old_axes]
+            _fields_now = self._view_range_fields()
+            if (getattr(self, '_view_ptype', None) != self.plot_type.get()
+                    or len(_cur) != len(getattr(self, '_view_end', None) or [])
+                    or _fields_now != getattr(self, '_view_fields', None)):
+                self._view_saved = None
+            elif _cur != self._view_end:
+                self._view_saved = _cur
+        except Exception:
+            pass
+        restore_view = getattr(self, '_view_saved', None)
+
         self.fig.clear()
 
         def val(var, default=None, type_fn=float):
@@ -5012,6 +5064,31 @@ class InteractivePlotter:
                               ha="right", va="bottom", fontsize=8, color="gray",
                               fontname=font, style="italic")
 
+            # --- RESTORE USER ZOOM (toolbar pan/zoom survives Update Plot) ---
+            # The saved zoom outranks X/Y range fields that were set BEFORE
+            # the zoom (most recent intent wins); editing a field afterwards
+            # already cleared the saved view in the capture step, so the
+            # fields apply instead. Skipped for 3D (persists via _3d_view).
+            if restore_view is not None and not is_3d and len(axes_list) == len(restore_view):
+                for a_new, (xlim, ylim, xs, ys) in zip(axes_list, restore_view):
+                    try:
+                        # Only restore when the scale type matches (a log
+                        # flip since the snapshot invalidates old limits).
+                        if a_new.get_xscale() == xs:
+                            a_new.set_xlim(xlim)
+                        if a_new.get_yscale() == ys:
+                            a_new.set_ylim(ylim)
+                    except Exception:
+                        pass
+
+            # Record the fresh view state (baseline for the NEXT update's
+            # zoom/pan detection; _view_saved itself stays sticky).
+            self._view_axes = list(axes_list)
+            self._view_end = [(a.get_xlim(), a.get_ylim(), a.get_xscale(), a.get_yscale())
+                              for a in axes_list]
+            self._view_ptype = ptype
+            self._view_fields = self._view_range_fields()
+
             self.canvas.draw_idle()
 
         except Exception as e:
@@ -5184,6 +5261,17 @@ class InteractivePlotter:
         for s_var, e_var in self.v_y_breaks + self.v_x_breaks:
             s_var.set("")
             e_var.set("")
+        # Also drop the remembered toolbar zoom so Reset Ranges really
+        # returns to the full auto range (not the last zoomed view).
+        # _view_end is synced to the LIVE limits too — otherwise the next
+        # update's change detection would see zoomed != baseline and simply
+        # re-save the zoom we just cleared.
+        self._view_saved = None
+        try:
+            self._view_end = [(a.get_xlim(), a.get_ylim(), a.get_xscale(), a.get_yscale())
+                              for a in (self._view_axes or [self.ax])]
+        except Exception:
+            self._view_end = None
         self.update_plot()
 
     def export_plot(self):
