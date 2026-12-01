@@ -845,6 +845,10 @@ class InteractivePlotter:
         # Bind right-click on canvas for context menu (works even when no legend is visible)
         self.canvas.mpl_connect('button_press_event', self._on_canvas_right_click)
 
+        # Hover a data line -> its legend entry bolds (connected ONCE; the
+        # line->text mapping is refreshed on every plot update)
+        self.canvas.mpl_connect('motion_notify_event', self._on_plot_hover)
+
         # 3D Line: drag-to-rotate (NavigationToolbar2Tk has no 3D orbit)
         self._rot3d_press_cid = self.canvas.mpl_connect('button_press_event', self._on_3d_rotate_press)
         self._rot3d_drag_cid = self.canvas.mpl_connect('motion_notify_event', self._on_3d_rotate_drag)
@@ -3792,6 +3796,11 @@ class InteractivePlotter:
             
             # Track ALL line objects per series (for broken Y-axis, each series has 2 lines)
             self._series_line_groups = {}
+            # Line -> legend text mapping for hover highlighting (filled when
+            # the legend is created; empty otherwise)
+            self._legend_text_by_line = {}
+            self._hover_line = None
+            self._hover_orig_width = {}
             
             # Initialize label text objects (for custom positioning later) - MUST be before plot type sections
             xlabel_text = None
@@ -4824,6 +4833,10 @@ class InteractivePlotter:
                     legend = legend_ax.legend(lines, labels, loc=loc, ncol=ncol,
                                               bbox_to_anchor=bbox_to_anchor,
                                               prop={'size': leg_sz, 'family': font})
+
+                    # Line -> legend text mapping for hover highlighting
+                    # (hovering a data line bolds its legend entry)
+                    self._legend_text_by_line = dict(zip(lines, legend.get_texts()))
                     
                     # Apply legend fill color and transparency
                     legend.get_frame().set_facecolor(self.legend_fill_color)
@@ -5069,7 +5082,14 @@ class InteractivePlotter:
             # the zoom (most recent intent wins); editing a field afterwards
             # already cleared the saved view in the capture step, so the
             # fields apply instead. Skipped for 3D (persists via _3d_view).
+            # home_views = the PRE-restore view (autoscale / typed ranges) —
+            # used below to re-seed the toolbar's Home button.
+            home_views = None
             if restore_view is not None and not is_3d and len(axes_list) == len(restore_view):
+                try:
+                    home_views = [a._get_view() for a in axes_list]
+                except Exception:
+                    home_views = None
                 for a_new, (xlim, ylim, xs, ys) in zip(axes_list, restore_view):
                     try:
                         # Only restore when the scale type matches (a log
@@ -5088,6 +5108,32 @@ class InteractivePlotter:
                               for a in axes_list]
             self._view_ptype = ptype
             self._view_fields = self._view_range_fields()
+
+            # --- RE-SEED THE TOOLBAR NAV STACK (Home / Back buttons) ---
+            # fig.clear() orphans the previous axes; the toolbar's nav stack
+            # holds axes as WEAK references, so after every rebuild its
+            # entries die and Home/Back stop reacting (mpl >= 3.6 behavior).
+            # Rebuild the stack: entry 0 = the pre-zoom view (what Home
+            # returns to), entry 1 = the current (possibly zoomed) view.
+            try:
+                from weakref import WeakKeyDictionary
+                tb = getattr(self, 'toolbar', None)
+                stack = getattr(tb, '_nav_stack', None) if tb is not None else None
+                if stack is not None and axes_list and not is_3d:
+                    if home_views is None or len(home_views) != len(axes_list):
+                        home_views = [a._get_view() for a in axes_list]
+                    home_entry = WeakKeyDictionary()
+                    cur_entry = WeakKeyDictionary()
+                    for a, hv in zip(axes_list, home_views):
+                        pos = (a.get_position(True).frozen(), a.get_position().frozen())
+                        home_entry[a] = (hv, pos)
+                        cur_entry[a] = (a._get_view(), pos)
+                    stack.clear()
+                    stack.push(home_entry)
+                    stack.push(cur_entry)
+                    tb.set_history_buttons()
+            except Exception:
+                pass
 
             self.canvas.draw_idle()
 
@@ -5900,6 +5946,60 @@ class InteractivePlotter:
         screen_x = self.canvas.get_tk_widget().winfo_rootx() + int(event.x)
         screen_y = self.canvas.get_tk_widget().winfo_rooty() + int(event.y)
         self._show_line_toggle_menu(screen_x, screen_y)
+
+    def _on_plot_hover(self, event):
+        """Hover a data line -> bold its legend entry + thicken the line.
+
+        Runs on every mouse move over the canvas; hit-tests only the lines
+        that currently have a legend entry (first hit wins).
+        """
+        mapping = getattr(self, '_legend_text_by_line', None)
+        if not mapping or event.inaxes is None:
+            self._set_hover_line(None)
+            return
+        hovered = None
+        for ln in mapping:
+            try:
+                if ln.get_visible() and ln.axes is event.inaxes and ln.contains(event)[0]:
+                    hovered = ln
+                    break
+            except Exception:
+                pass
+        self._set_hover_line(hovered)
+
+    def _set_hover_line(self, ln):
+        """Apply/remove the hover emphasis (bold legend text + thick line)."""
+        if ln is getattr(self, '_hover_line', None):
+            return
+        changed = False
+        prev = getattr(self, '_hover_line', None)
+        if prev is not None:
+            try:
+                txt = self._legend_text_by_line.get(prev)
+                if txt is not None:
+                    txt.set_fontweight('normal')
+                w = getattr(self, '_hover_orig_width', {}).pop(prev, None)
+                if w is not None and hasattr(prev, 'set_linewidth'):
+                    prev.set_linewidth(w)
+                changed = True
+            except Exception:
+                pass
+        self._hover_line = ln
+        if ln is not None:
+            try:
+                txt = self._legend_text_by_line.get(ln)
+                if txt is not None:
+                    txt.set_fontweight('bold')
+                if hasattr(ln, 'set_linewidth'):
+                    if getattr(self, '_hover_orig_width', None) is None:
+                        self._hover_orig_width = {}
+                    self._hover_orig_width[ln] = ln.get_linewidth()
+                    ln.set_linewidth(ln.get_linewidth() * 1.8 + 0.8)
+                changed = True
+            except Exception:
+                pass
+        if changed:
+            self.canvas.draw_idle()
 
     def on_legend_pick(self, event):
         """Handle click on legend to toggle line and legend entry visibility."""
