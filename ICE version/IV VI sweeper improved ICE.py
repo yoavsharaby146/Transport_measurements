@@ -212,6 +212,152 @@ def next_file_number(directory, sweep_type):
     return n
 
 
+# ==================== BIAS / GATE SAFETY LIMITS ====================
+# User-imposed hard limits: a ramp or sweep whose setpoint would leave the
+# saved limits is REFUSED before anything is driven (never silently
+# clamped). Stored in instrument_overrides.json next to this file (same
+# key style as 'theme' and the magnet's 'magnet_safety_limits'), so they
+# survive restarts. The dialog opens after EVERY instrument connect —
+# reconnect included, exactly like the magnet safety dialog — and can be
+# reopened anytime via the 'Safety limits...' / 'Limits' buttons.
+SAFETY_DEFAULT_LIMITS = {
+    'bias':  {'v_min': -0.2, 'v_max': 0.2, 'i_min': -1e-6, 'i_max': 1e-6},
+    'gate1': {'v_min': -5.0, 'v_max': 5.0},
+    'gate2': {'v_min': -5.0, 'v_max': 5.0},
+}
+
+_LIMIT_FIELDS = {
+    'bias':  (('v_min', 'Voltage min (V)'), ('v_max', 'Voltage max (V)'),
+              ('i_min', 'Current min (A)'), ('i_max', 'Current max (A)')),
+    'gate1': (('v_min', 'Voltage min (V)'), ('v_max', 'Voltage max (V)')),
+    'gate2': (('v_min', 'Voltage min (V)'), ('v_max', 'Voltage max (V)')),
+}
+
+
+def load_safety_limits():
+    """Saved limits merged over the defaults (missing keys fall back)."""
+    limits = {w: dict(v) for w, v in SAFETY_DEFAULT_LIMITS.items()}
+    try:
+        with open(_theme_overrides_path(), "r", encoding="utf-8") as f:
+            saved = json.load(f).get("safety_limits") or {}
+        for which, vals in saved.items():
+            if which in limits:
+                for k in limits[which]:
+                    if k in vals:
+                        limits[which][k] = float(vals[k])
+    except Exception:
+        pass
+    return limits
+
+
+def save_safety_limits(limits):
+    """Merge the safety limits into instrument_overrides.json."""
+    data = {}
+    try:
+        with open(_theme_overrides_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    data["safety_limits"] = {w: {k: float(v) for k, v in vals.items()}
+                             for w, vals in limits.items()}
+    with open(_theme_overrides_path(), "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+def check_gate_voltage(gi, v):
+    """None when v (V) is inside Gate gi's limits, else an error message."""
+    lim = load_safety_limits()[f'gate{gi}']
+    if not (lim['v_min'] <= v <= lim['v_max']):
+        return (f"Gate {gi} voltage {v:g} V is outside the safety limits "
+                f"[{lim['v_min']:g}, {lim['v_max']:g}] V — fix the value or "
+                "raise the limits (Safety limits...)")
+    return None
+
+
+def check_bias_level(v, sweep_type):
+    """None when the bias setpoint is inside the limits, else a message.
+    v is in mV for 'iv' and A for 'vi' (the GUI entry units)."""
+    lim = load_safety_limits()['bias']
+    if sweep_type == 'iv':
+        lo, hi = lim['v_min'] * 1000.0, lim['v_max'] * 1000.0
+        if not (lo <= v <= hi):
+            return (f"Bias setpoint {v:g} mV is outside the safety limits "
+                    f"[{lo:g}, {hi:g}] mV — fix the value or raise the "
+                    "limits (Limits button)")
+    else:
+        lo, hi = lim['i_min'], lim['i_max']
+        if not (lo <= v <= hi):
+            return (f"Bias setpoint {v:g} A is outside the safety limits "
+                    f"[{lo:g}, {hi:g}] A — fix the value or raise the "
+                    "limits (Limits button)")
+    return None
+
+
+def open_safety_limits_dialog(app, which):
+    """Modal dialog for one channel's safety limits (bias / gate1 / gate2).
+
+    Opens automatically after every connect — reconnect included, exactly
+    like the magnet safety dialog — and anytime via the 'Safety
+    limits...' buttons. Cancel keeps the saved values.
+    """
+    names = {'bias': 'Bias', 'gate1': 'Gate 1', 'gate2': 'Gate 2'}
+    fields = _LIMIT_FIELDS[which]
+    saved = load_safety_limits()[which]
+    dlg = tk.Toplevel(app.root)
+    dlg.title(f"{names[which]} safety limits")
+    dlg.transient(app.root)
+    dlg.resizable(False, False)
+    dlg.grab_set()
+    # plain Toplevel keeps the light system background — paint it with the
+    # palette so dark mode does not show grey gaps behind the widgets
+    dlg.configure(bg=COLORS["background"])
+    ttk.Label(dlg, text="Ramps and sweeps are REFUSED when a setpoint would "
+                        "leave these limits\n(sweeps pass through 0, so each "
+                        "range must contain 0). Saved to\n"
+                        "instrument_overrides.json.",
+              style="Muted.TLabel", justify="left").grid(
+                  row=0, column=0, columnspan=2, padx=10, pady=8, sticky="w")
+    entries = {}
+    for r, (key, label) in enumerate(fields, start=1):
+        ttk.Label(dlg, text=label + ":").grid(
+            row=r, column=0, padx=6, pady=2, sticky="e")
+        ent = ttk.Entry(dlg, width=10)
+        ent.insert(0, f"{saved[key]:g}")
+        ent.grid(row=r, column=1, padx=6, pady=2, sticky="w")
+        entries[key] = ent
+    status = ttk.Label(dlg, text="", foreground=COLORS["abort"])
+    status.grid(row=len(fields) + 1, column=0, columnspan=2, padx=10,
+                sticky="w")
+
+    def do_save():
+        try:
+            new = {k: float(entries[k].get()) for k, _ in fields}
+        except ValueError:
+            status.config(text="All limits must be numbers")
+            return
+        for a, b in (('v_min', 'v_max'), ('i_min', 'i_max')):
+            if a in new and not new[a] < 0 < new[b]:
+                status.config(text=f"{a} must be < 0 < {b}")
+                return
+        limits = load_safety_limits()
+        limits[which] = new
+        try:
+            save_safety_limits(limits)
+        except Exception as e:
+            messagebox.showerror("Save failed", str(e), parent=dlg)
+            return
+        app.log(f"{names[which]} safety limits saved: "
+                + ", ".join(f"{k}={new[k]:g}" for k, _ in fields))
+        dlg.destroy()
+
+    btns = ttk.Frame(dlg)
+    btns.grid(row=len(fields) + 2, column=0, columnspan=2, padx=10, pady=10,
+              sticky="e")
+    ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(
+        side="left", padx=4)
+    ttk.Button(btns, text="Save", command=do_save).pack(side="left", padx=4)
+
+
 # ==================== ICE-only: cryostat log reader ====================
 # Same reader as the ICE version's configuration.py: today's ICElog file on
 # the ICE PC, columns 5-8 of the last complete line are the cryostat
@@ -390,6 +536,10 @@ class GateChannel:
             side="left", padx=2)
         ttk.Button(btns, text="Measure Once", command=self.measure_once).pack(
             side="left", padx=2)
+        ttk.Button(btns, text="Safety limits...",
+                   command=lambda: open_safety_limits_dialog(
+                       self.app, f'gate{self.index}')).pack(
+                           side="left", padx=2)
 
         self.lbl_status = ttk.Label(box, text=f"Gate {self.index}: --- V",
                                     font=("Consolas", 9))
@@ -452,11 +602,28 @@ class GateChannel:
             self.app.log(f"Gate {self.index} ({self.kind_combo.get()}{extra}) "
                          f"connected: {addr}")
             self.update_status()
+            # safety limits: dialog after EVERY connect (reconnect included),
+            # exactly like the magnet; a live level outside the limits is
+            # only WARNED about, never auto-driven
+            open_safety_limits_dialog(self.app, f'gate{self.index}')
+            self._warn_if_outside_limits()
         except Exception as e:
             self._forget_connection()
             messagebox.showerror("Connection Error",
                                  f"Failed to connect Gate {self.index}:\n{e}")
             self.app.log(f"Gate {self.index} connection failed: {e}")
+
+    def _warn_if_outside_limits(self):
+        """Log a warning when the gate's live level is already outside the
+        saved limits (never auto-drives: the user decides what to do)."""
+        lvl = self.read_level()
+        if lvl is None:
+            return
+        lim = load_safety_limits()[f'gate{self.index}']
+        if not (lim['v_min'] <= lvl <= lim['v_max']):
+            self.app.log(f"WARNING: Gate {self.index} is at {lvl:.4f} V, "
+                         f"outside the safety limits "
+                         f"[{lim['v_min']:g}, {lim['v_max']:g}] V")
 
     def _forget_connection(self):
         self.inst = None
@@ -863,6 +1030,13 @@ class GateChannel:
             nplc = float(self.ent_nplc.get())
         except ValueError as e:
             messagebox.showerror("Error", f"Invalid gate {self.index} parameters: {e}")
+            return
+
+        # SAFETY: refuse a manual ramp whose target leaves the saved limits
+        err = check_gate_voltage(self.index, target)
+        if err:
+            messagebox.showerror("Safety limit", err)
+            self.app.log(err)
             return
 
         self.app.saved_params.update({
@@ -1366,6 +1540,9 @@ class IVVISweeperImproved:
                                       command=self.toggle_bias_output)
         self.btn_bias_out.grid(row=0, column=4, padx=5)
         ttk.Button(conn, text="Reset", command=self.reset_bias, width=7).grid(row=0, column=5, padx=5)
+        ttk.Button(conn, text="Limits", width=7,
+                   command=lambda: open_safety_limits_dialog(self, 'bias')).grid(
+                       row=0, column=6, padx=5)
 
         # Gate 1 + Gate 2 rows (independent, selectable type)
         self.gates[0].build_connection_row(conn, 1)
@@ -2119,6 +2296,12 @@ class IVVISweeperImproved:
                 self.bias_inst.adapter.connection.write_termination = '\n'
             self.log(f"Bias (Keithley 2450) connected: {addr}")
             self.update_bias_status()
+            # safety limits: dialog after EVERY connect (reconnect included),
+            # exactly like the magnet
+            open_safety_limits_dialog(self, 'bias')
+            lim = load_safety_limits()['bias']
+            self.log(f"Bias safety limits: V [{lim['v_min']:g}, {lim['v_max']:g}] V, "
+                     f"I [{lim['i_min']:g}, {lim['i_max']:g}] A")
         except Exception as e:
             self.bias_inst = None
             messagebox.showerror("Connection Error", f"Failed to connect bias:\n{e}")
@@ -2284,6 +2467,12 @@ class IVVISweeperImproved:
 
         sweep_type = str(ov.get('sweep_type', self.sweep_type_var.get()))
         mode = str(ov.get('mode', self.loop_mode_var.get()))
+        # SAFETY: bias setpoints must be inside the saved limits (the sweep
+        # also passes through 0, which the limits always contain)
+        for v, lbl in ((sp1, 'Sp1'), (sp2, 'Sp2')):
+            err = check_bias_level(v, sweep_type)
+            if err:
+                raise ValueError(f"{lbl}: {err}")
         # plain-sweep mode: gates are NEVER driven by the sweep (control them
         # manually via section 2). The checkboxes only choose which gate
         # voltages get documented as columns in the file.
@@ -2401,6 +2590,17 @@ class IVVISweeperImproved:
             except ValueError as e:
                 raise ValueError(f"Invalid held-gate target (enter a valid Target "
                                  f"in section 2): {e}")
+
+        # SAFETY: every programmed gate voltage (loop points and held-gate
+        # targets, sequence overrides included) must be inside the saved
+        # gate limits — the run is refused, never silently clamped
+        for _pt in points:
+            for _gi, _v in ((1, _pt[0]), (2, _pt[1])):
+                if _v is None:
+                    continue
+                err = check_gate_voltage(_gi, _v)
+                if err:
+                    raise ValueError(err)
 
         # remember the GUI values for the next launch of this dialog
         if sweep_type == "iv":
@@ -2807,6 +3007,10 @@ Example 4 — gates x fields overnight (Sequence tab)
 
 SAFETY NOTES
 ------------
+- Bias and gate setpoints are checked against saved safety limits (the
+  dialog opens at every connect; 'Safety limits...' / 'Limits' reopens
+  it). A ramp or sweep that would leave the limits is REFUSED before it
+  starts — nothing is silently clamped or auto-driven.
 - Magnet ramps NEVER exceed the per-range safety limits (clamped + logged).
 - Gate voltages always ramp slowly (ramp step/delay), never jump.
 - Closing the program or aborting does not switch outputs off or quench
