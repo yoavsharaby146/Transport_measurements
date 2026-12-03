@@ -11,6 +11,22 @@ import time
 import threading
 import numpy as np
 
+# End-of-sweep IV/VI plot (first two CSV columns of every finished sweep).
+# Optional: the program keeps working without matplotlib — the plot is
+# simply skipped with a log warning.
+try:
+    import matplotlib
+    matplotlib.use("TkAgg")
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_tkagg import (FigureCanvasTkAgg,
+                                                   NavigationToolbar2Tk)
+    MATPLOTLIB_AVAILABLE = True
+except ImportError:
+    MATPLOTLIB_AVAILABLE = False
+    Figure = FigureCanvasTkAgg = NavigationToolbar2Tk = None
+    print("\nWARNING: matplotlib not installed — the end-of-sweep IV/VI "
+          "plot will be skipped ('pip install matplotlib').\n")
+
 current_dir = os.path.dirname(os.path.abspath(__file__))
 repo_root = os.path.join(current_dir, '..')
 sys.path.insert(0, repo_root)  # front of path: resolves Instruments/ at repo root
@@ -1447,6 +1463,14 @@ class IVVISweeperImproved:
         self._sequence_steps = []
         self._sequence_path = ""
         self._seq_abort = False
+        # end-of-sweep IV/VI plot window: created on first use; ONE shared
+        # window whose curve is replaced by every finished sweep (so gate /
+        # field loops do not open a window per point)
+        self._plot_win = None
+        self._plot_fig = None
+        self._plot_ax = None
+        self._plot_line = None
+        self._plot_canvas = None
 
         self.saved_params = {
             # IV sweep (voltage source)
@@ -1792,6 +1816,12 @@ class IVVISweeperImproved:
         self.lbl_progress = ttk.Label(row1, text="Ready",
                                       font=("Segoe UI", 10, "bold"))
         self.lbl_progress.pack(side="left", padx=10)
+        # live plot of the first two CSV columns after each finished sweep
+        # (IV: Current vs Voltage; VI: Voltage vs Current)
+        self.plot_after_var = tk.BooleanVar(value=False)
+        self.chk_plot_after = ttk.Checkbutton(
+            row1, text="Plot after sweep", variable=self.plot_after_var)
+        self.chk_plot_after.pack(side="left", padx=10)
 
         # === LOG (docked right, always visible; divider is draggable) ===
         logf = ttk.LabelFrame(body, text="Instrument & measurement messages", padding=8)
@@ -1964,7 +1994,7 @@ class IVVISweeperImproved:
                            "{start,end,step,rate}, settle, loop_ramp_step (mV),\n"
                            "loop_ramp_delay, points (movement), dual_outer, "
                            "doc_field, doc_temp, held_readback, record_gates, "
-                           "return_gates, return_field. '#' comments allowed.",
+                           "return_gates, return_field, plot_after. '#' comments allowed.",
                   style="Muted.TLabel", justify="left").pack(anchor="w", pady=(6, 0))
 
         self._update_ui_labels()
@@ -2630,6 +2660,7 @@ class IVVISweeperImproved:
                              and mode not in ("none", "field")),
             'return_field': (flag('return_field', self.return_field_var)
                              and mode == "field"),
+            'plot_after': flag('plot_after', self.plot_after_var),
         }
         params.update(gate_cfg)
         return params
@@ -2870,6 +2901,7 @@ class IVVISweeperImproved:
                 'held_readback': self.held_readback_var.get(),
                 'return_gates': self.return_gates_var.get(),
                 'return_field': self.return_field_var.get(),
+                'plot_after': self.plot_after_var.get(),
             }
             gates = {}
             for gi, key in ((1, 'g1'), (2, 'g2')):
@@ -2969,6 +3001,10 @@ Pick a Save Directory, press RUN SWEEP (ABORT stops). Files are named
 IV_007_G1_1.000V_B_0.250T_T_1.23K_Sp1_1000mV_...  with sequential numbers
 continuing past existing files. The divider between the tabs and the log
 is draggable.
+"Plot after sweep" opens a live plot of each finished sweep's first two
+CSV columns: IV = Current (y) vs Voltage (x), VI = Voltage (y) vs Current
+(x). One reused window (the new sweep replaces the curve), so gate and
+field loops do not flood the screen. Needs matplotlib.
 
 "Theme:" switches light/dark live.
 
@@ -3064,7 +3100,8 @@ Step keys (all optional unless noted)
   settle, loop_ramp_step (mV), loop_ramp_delay, points (movement),
   dual_outer      "1" or "2"  (which gate is outer in dual 2D maps)
   doc_field, doc_temp, held_readback, record_gates ([1,2]),
-  return_gates, return_field   true/false overrides of the GUI checkboxes
+  return_gates, return_field, plot_after (end-of-sweep IV/VI plot)
+  true/false overrides of the GUI checkboxes
 
 Nesting / cross products (gates x fields etc.)
 ---------------------------------------------
@@ -3294,7 +3331,8 @@ slowly; ABORT stops the current sweep and the whole sequence.
         for lbl, k in (("Record field", 'doc_field'), ("Record temp", 'doc_temp'),
                        ("Held readback", 'held_readback'),
                        ("Return gates", 'return_gates'),
-                       ("Return field", 'return_field')):
+                       ("Return field", 'return_field'),
+                       ("Plot after sweep", 'plot_after')):
             flag_row(orow1, lbl + ":", k)
         orow2 = ttk.Frame(optf)
         orow2.pack(fill="x", pady=(4, 0))
@@ -3842,6 +3880,10 @@ slowly; ABORT stops the current sweep and the whole sequence.
                 csv_path = os.path.join(p['save_dir'], name + ".csv")
                 np.savetxt(csv_path, np.vstack(cols).T, delimiter=',', header=header)
                 self.log(f"Saved: {name}.csv")
+                # live end-of-sweep plot of the first two CSV columns
+                # (IV: Current vs Voltage; VI: Voltage vs Current)
+                if p.get('plot_after'):
+                    self._show_sweep_plot(sweep_type, x, y, name)
 
             # After a loop, gates (0 V) and field (0 T) are returned to zero
             # ONLY when the user checked the matching 'Return ... to 0' box
@@ -3901,6 +3943,76 @@ slowly; ABORT stops the current sweep and the whole sequence.
             self.root.after(0, lambda: self.btn_abort.config(state="disabled"))
             for ch in self.gates:
                 self.root.after(0, lambda ch=ch: ch.btn_ramp.config(state="normal"))
+
+    # ==================== END-OF-SWEEP IV/VI PLOT ====================
+
+    def _show_sweep_plot(self, sweep_type, x, y, title):
+        """Plot the first two CSV columns of a finished sweep (toggleable).
+
+        IV sweep (source V, measure I): Voltage on x, Current on y.
+        VI sweep (source I, measure V): Current on x, Voltage on y.
+        One shared window: every finished sweep REPLACES the curve, so gate
+        and field loops do not open a window per point. matplotlib's TkAgg
+        backend must be driven from the Tk main thread, so the actual
+        drawing is deferred with root.after (the arrays are copied first so
+        later reuse in the sweep thread can never change a shown plot).
+        """
+        if not MATPLOTLIB_AVAILABLE:
+            self.log("Note: matplotlib not installed — no end-of-sweep plot "
+                     "('pip install matplotlib')")
+            return
+        xs = np.array(x, copy=True)
+        ys = np.array(y, copy=True)
+        if xs.size == 0 or ys.size == 0:
+            return
+
+        def _do():
+            try:
+                if self._plot_win is None or not self._plot_win.winfo_exists():
+                    win = tk.Toplevel(self.root)
+                    win.title("IV/VI Sweeper ICE — sweep plot")
+                    win.configure(bg=COLORS["background"])
+                    win.geometry("600x460")
+                    fig = Figure(figsize=(5.6, 4.0), dpi=100,
+                                 facecolor=COLORS["surface"])
+                    ax = fig.add_subplot(111)
+                    ax.set_facecolor(COLORS["surface"])
+                    self._plot_line, = ax.plot([], [], 'o-', ms=3, lw=1.2,
+                                               color=COLORS["accent"])
+                    canvas = FigureCanvasTkAgg(fig, master=win)
+                    toolbar = NavigationToolbar2Tk(canvas, win)  # packs bottom
+                    toolbar.update()
+                    canvas.get_tk_widget().pack(fill="both", expand=True)
+                    self._plot_win, self._plot_fig = win, fig
+                    self._plot_ax, self._plot_canvas = ax, canvas
+                # restyle text for the CURRENT theme, then update the data
+                ax = self._plot_ax
+                txt = COLORS["text"]
+                ax.xaxis.label.set_color(txt)
+                ax.yaxis.label.set_color(txt)
+                ax.title.set_color(txt)
+                ax.tick_params(colors=txt)
+                for spine in ax.spines.values():
+                    spine.set_color(COLORS["border"])
+                if sweep_type == "iv":
+                    ax.set_xlabel("Voltage (V)")
+                    ax.set_ylabel("Current (A)")
+                else:
+                    ax.set_xlabel("Current (A)")
+                    ax.set_ylabel("Voltage (V)")
+                ax.set_title(title)
+                ax.grid(True, alpha=0.35)
+                self._plot_line.set_data(xs, ys)
+                ax.relim()
+                ax.autoscale_view()
+                self._plot_fig.tight_layout()
+                self._plot_canvas.draw_idle()
+                self._plot_win.deiconify()
+                self._plot_win.lift()
+            except Exception as e:
+                self._log_internal(f"Plot error: {e}")
+
+        self.root.after(0, _do)
 
     def apply_theme(self, theme):
         """Switch the palette LIVE: ttk widgets follow _setup_style instantly;
