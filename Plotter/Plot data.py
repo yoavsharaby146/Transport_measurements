@@ -30,6 +30,81 @@ from tkinter import ttk, filedialog, messagebox, colorchooser, PhotoImage
 # --- Standard Library (additional) ---
 import re
 
+# ==================== DRAG & DROP (optional) ====================
+# Drag CSV/Excel files, whole folders, or a saved session (.json) from
+# Explorer onto the window to load them. Needs one extra package:
+#     pip install tkinterdnd2
+# Without it the program runs exactly as before, just without drag & drop.
+import time
+
+try:
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+except ImportError:
+    TkinterDnD = None
+    DND_FILES = None
+
+DATA_EXTENSIONS = ('.csv', '.xlsx', '.xls')
+
+
+def make_root():
+    """Main window; it accepts dropped files when tkinterdnd2 is installed."""
+    if TkinterDnD is not None:
+        try:
+            return TkinterDnD.Tk()
+        except Exception as e:  # package found but its Tk extension failed to load
+            print(f"Drag & drop disabled: {e}")
+    return tk.Tk()
+
+
+def dnd_available(root):
+    return DND_FILES is not None and hasattr(root, 'TkdndVersion')
+
+
+def split_dropped_paths(paths):
+    """Sort dropped items into (data_files, session_files).
+    A dropped folder adds the data files directly inside it."""
+    data, sessions = [], []
+    for p in paths:
+        if os.path.isdir(p):
+            for name in sorted(os.listdir(p)):
+                full = os.path.join(p, name)
+                if os.path.isfile(full) and name.lower().endswith(DATA_EXTENSIONS):
+                    data.append(full)
+        elif p.lower().endswith(DATA_EXTENSIONS):
+            data.append(p)
+        elif p.lower().endswith('.json'):
+            sessions.append(p)
+    return data, sessions
+
+
+def same_path(a, b):
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def enable_file_drop(root, widgets, on_drop):
+    """Let each widget accept dropped files; on_drop(paths) gets the list."""
+    if not dnd_available(root):
+        return False
+
+    last = {'paths': None, 'time': 0.0}
+
+    def handle(event):
+        # splitlist copes with paths containing spaces ({C:/my data/a.csv})
+        paths = list(root.tk.splitlist(event.data))
+        # one drop can reach two stacked targets: handle it only once
+        now = time.monotonic()
+        if paths == last['paths'] and now - last['time'] < 1.0:
+            return event.action
+        last['paths'], last['time'] = paths, now
+        # load after the drop completes so Explorer isn't left waiting
+        root.after(10, lambda: on_drop(paths))
+        return event.action
+
+    for w in widgets:
+        w.drop_target_register(DND_FILES)
+        w.dnd_bind('<<Drop>>', handle)
+    return True
+
 # ==================== CONSTANTS ====================
 
 COLORMAPS = [
@@ -489,6 +564,11 @@ class InteractivePlotter:
                                                                                           columnspan=4, sticky='ew',
                                                                                           pady=5)
         row += 1
+        if dnd_available(self.root):
+            ttk.Label(control_frame, text="Tip: you can also drag files, folders or a session (.json)\n"
+                                          "from Explorer onto this window.",
+                      foreground='gray', font=('Arial', 8)).grid(row=row, column=0, columnspan=4, sticky='w')
+            row += 1
 
         # Compact dataset list with button to open separate window
         ds_frame = ttk.Frame(control_frame)
@@ -837,7 +917,15 @@ class InteractivePlotter:
         # Then pack canvas with expand - this ensures toolbar stays visible
         self.canvas.get_tk_widget().pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         
-        self.ax.text(0.5, 0.5, 'Load data file to begin', ha='center', va='center', fontsize=16, color='gray')
+        empty_msg = ('Load a data file to begin\n(or drag files here)' if dnd_available(self.root)
+                     else 'Load data file to begin')
+        self.ax.text(0.5, 0.5, empty_msg, ha='center', va='center', fontsize=16, color='gray')
+
+        # accept dropped files anywhere on the main areas of the window
+        enable_file_drop(self.root,
+                         [self.root, self.canvas.get_tk_widget(), plot_frame,
+                          self.control_canvas, self.control_frame, self.dataset_listbox],
+                         self._on_files_dropped)
         self.ax.set_xticks([]);
         self.ax.set_yticks([])
         self.canvas.draw_idle()
@@ -2116,6 +2204,33 @@ class InteractivePlotter:
             tree.yview_scroll(int(-1 * (event.delta / 120)), "units")
         tree.bind("<MouseWheel>", on_mousewheel)
         wizard.protocol("WM_DELETE_WINDOW", lambda: (tree.unbind("<MouseWheel>"), wizard.destroy()))
+
+    def _on_files_dropped(self, paths):
+        """Files / folders / a session dragged onto the window."""
+        data, sessions = split_dropped_paths(paths)
+        if sessions:
+            if self.datasets and not messagebox.askyesno(
+                    "Load Session",
+                    f"Load session '{os.path.basename(sessions[0])}'?\n"
+                    "This replaces the data and settings currently loaded."):
+                return
+            self.load_session(sessions[0])
+            return
+        if not data:
+            messagebox.showinfo("Nothing to load",
+                                "Drop CSV / Excel files, a folder containing them, "
+                                "or a saved session (.json).")
+            return
+        # skip files that are already loaded (or dropped twice)
+        loaded = list(self.dataset_paths.values())
+        new = []
+        for p in data:
+            if not any(same_path(p, q) for q in loaded + new):
+                new.append(p)
+        if not new:
+            messagebox.showinfo("Already loaded", "Those files are already loaded.")
+            return
+        self._load_files_from_list(new)
 
     def _load_files_from_list(self, filepaths):
         """Load a list of file paths into the datasets dictionary.
@@ -7872,16 +7987,18 @@ class InteractivePlotter:
         # Update remaining line names/numbers in the combo
         self.draw_line_status.set(f"Deleted line {idx+1}.")
 
-    def load_session(self):
-        """Load a session from a JSON cache file."""
-        # Determine where to look
-        initial_dir = self.cache_folder if self.cache_folder else "."
-        
-        filepath = filedialog.askopenfilename(
-            initialdir=initial_dir,
-            filetypes=[("JSON Cache", "*.json"), ("All files", "*.*")],
-            title="Load Session Cache"
-        )
+    def load_session(self, filepath=None):
+        """Load a session from a JSON cache file (asks for one if no path given,
+        drag & drop passes the dropped file's path)."""
+        if filepath is None:
+            # Determine where to look
+            initial_dir = self.cache_folder if self.cache_folder else "."
+
+            filepath = filedialog.askopenfilename(
+                initialdir=initial_dir,
+                filetypes=[("JSON Cache", "*.json"), ("All files", "*.*")],
+                title="Load Session Cache"
+            )
         
         if not filepath:
             return
@@ -8285,6 +8402,6 @@ class InteractivePlotter:
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
+    root = make_root()
     app = InteractivePlotter(root)
-    root.mainloop()
+    root.mainloop()

@@ -27,6 +27,81 @@ except ImportError as e:
         "'Plotter' folder in the repository."
     ) from e
 
+# ==================== DRAG & DROP (optional) ====================
+# Drag CSV/Excel files, whole folders, or a saved session (.json) from
+# Explorer onto the window to load them. Needs one extra package:
+#     pip install tkinterdnd2
+# Without it the program runs exactly as before, just without drag & drop.
+import time
+
+try:
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+except ImportError:
+    TkinterDnD = None
+    DND_FILES = None
+
+DATA_EXTENSIONS = ('.csv', '.xlsx', '.xls')
+
+
+def make_root():
+    """Main window; it accepts dropped files when tkinterdnd2 is installed."""
+    if TkinterDnD is not None:
+        try:
+            return TkinterDnD.Tk()
+        except Exception as e:  # package found but its Tk extension failed to load
+            print(f"Drag & drop disabled: {e}")
+    return tk.Tk()
+
+
+def dnd_available(root):
+    return DND_FILES is not None and hasattr(root, 'TkdndVersion')
+
+
+def split_dropped_paths(paths):
+    """Sort dropped items into (data_files, session_files).
+    A dropped folder adds the data files directly inside it."""
+    data, sessions = [], []
+    for p in paths:
+        if os.path.isdir(p):
+            for name in sorted(os.listdir(p)):
+                full = os.path.join(p, name)
+                if os.path.isfile(full) and name.lower().endswith(DATA_EXTENSIONS):
+                    data.append(full)
+        elif p.lower().endswith(DATA_EXTENSIONS):
+            data.append(p)
+        elif p.lower().endswith('.json'):
+            sessions.append(p)
+    return data, sessions
+
+
+def same_path(a, b):
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def enable_file_drop(root, widgets, on_drop):
+    """Let each widget accept dropped files; on_drop(paths) gets the list."""
+    if not dnd_available(root):
+        return False
+
+    last = {'paths': None, 'time': 0.0}
+
+    def handle(event):
+        # splitlist copes with paths containing spaces ({C:/my data/a.csv})
+        paths = list(root.tk.splitlist(event.data))
+        # one drop can reach two stacked targets: handle it only once
+        now = time.monotonic()
+        if paths == last['paths'] and now - last['time'] < 1.0:
+            return event.action
+        last['paths'], last['time'] = paths, now
+        # load after the drop completes so Explorer isn't left waiting
+        root.after(10, lambda: on_drop(paths))
+        return event.action
+
+    for w in widgets:
+        w.drop_target_register(DND_FILES)
+        w.dnd_bind('<<Drop>>', handle)
+    return True
+
 POLAR_THETA_ZERO = ["N (top)", "E (0 deg, standard)", "W", "S"]
 POLAR_THETA_ZERO_MAP = {"E (0 deg, standard)": "E", "N (top)": "N", "W": "W", "S": "S"}
 POLAR_DIRECTION = ["Counter-clockwise", "Clockwise"]
@@ -250,6 +325,10 @@ class AngularPolarPlotter:
         sess.pack(fill='x', pady=2)
         ttk.Button(sess, text="Save Session", command=self.save_session).pack(side='left', fill='x', expand=True, padx=1)
         ttk.Button(sess, text="Load Session", command=self.load_session).pack(side='left', fill='x', expand=True, padx=1)
+        if dnd_available(self.root):
+            ttk.Label(left, text="Tip: you can also drag files, angle folders or a\n"
+                                 "session (.json) from Explorer onto this window.",
+                      foreground='gray', font=('Arial', 8)).pack(anchor='w', pady=(2, 0))
 
         ttk.Separator(left, orient='horizontal').pack(fill='x', pady=6)
         ttk.Label(left, text="Files (uncheck to skip, angle editable)",
@@ -374,6 +453,12 @@ class AngularPolarPlotter:
         NavigationToolbar2Tk(self.canvas, right)
         self.canvas.get_tk_widget().pack(fill='both', expand=True)
         self.ax = self.fig.add_subplot(111, projection='polar')
+
+        # accept dropped files anywhere on the main areas of the window
+        enable_file_drop(self.root,
+                         [self.root, self.canvas.get_tk_widget(), self.panel_canvas,
+                          left, self.file_canvas, self.file_inner],
+                         self._on_files_dropped)
 
     def _combo_row(self, parent, label, var, values):
         f = ttk.Frame(parent)
@@ -584,6 +669,11 @@ class AngularPolarPlotter:
                        ("CSV files", "*.csv"),
                        ("Excel files", "*.xlsx *.xls"),
                        ("All files", "*.*")])
+        if paths:
+            self._add_files(paths)
+
+    def _add_files(self, paths):
+        """Load data files (CSV/Excel) and add them to the file list."""
         for p in paths:
             try:
                 ext = os.path.splitext(p)[1].lower()
@@ -598,6 +688,33 @@ class AngularPolarPlotter:
         self.refresh_file_rows()
         self.refresh_x_columns()
         self.update_plot()
+
+    def _on_files_dropped(self, paths):
+        """Files / folders / a session dragged onto the window."""
+        data, sessions = split_dropped_paths(paths)
+        if sessions:
+            if self.files and not messagebox.askyesno(
+                    "Load Session",
+                    f"Load session '{os.path.basename(sessions[0])}'?\n"
+                    "This replaces the files and settings currently shown."):
+                return
+            self.load_session(sessions[0])
+            return
+        if not data:
+            messagebox.showinfo("Nothing to load",
+                                "Drop CSV / Excel files, a folder containing them, "
+                                "or a saved session (.json).")
+            return
+        # skip files that are already in the list
+        new = []
+        for p in data:
+            if not any(same_path(p, e["path"]) for e in self.files) and \
+                    not any(same_path(p, q) for q in new):
+                new.append(p)
+        if not new:
+            messagebox.showinfo("Already loaded", "Those files are already in the list.")
+            return
+        self._add_files(new)
 
     def load_folder(self):
         """Pick a folder; every CSV directly inside gets the folder's angle."""
@@ -773,9 +890,10 @@ class AngularPolarPlotter:
         except Exception as e:
             messagebox.showerror("Save Error", str(e))
 
-    def load_session(self):
-        path = filedialog.askopenfilename(
-            title="Load Session", filetypes=[("JSON session", "*.json")])
+    def load_session(self, path=None):
+        if path is None:  # button: ask; drag & drop passes the path directly
+            path = filedialog.askopenfilename(
+                title="Load Session", filetypes=[("JSON session", "*.json")])
         if not path:
             return
         try:
@@ -844,8 +962,14 @@ class AngularPolarPlotter:
             row = ttk.Frame(self.file_inner)
             row.pack(fill='x', pady=1)
             sw = entry["widgets"]
-            keep = tk.BooleanVar(value=bool(sw.get("session_keep", True)))
-            angle = tk.StringVar(value=sw.get("session_angle", "") or "")
+            # keep what the user already set (checkbox / typed angle) when the
+            # list is rebuilt after adding more files; fall back to session data
+            if sw.get("keep_var") is not None:
+                keep = tk.BooleanVar(value=bool(sw["keep_var"].get()))
+                angle = tk.StringVar(value=sw["angle_var"].get())
+            else:
+                keep = tk.BooleanVar(value=bool(sw.get("session_keep", True)))
+                angle = tk.StringVar(value=sw.get("session_angle", "") or "")
             if not angle.get():
                 guessed = detect_angle(entry["path"])
                 if guessed is not None:
@@ -1190,6 +1314,6 @@ if __name__ == "__main__":
         print("angular polar self-check OK")
         sys.exit(0)
 
-    root = tk.Tk()
+    root = make_root()
     app = AngularPolarPlotter(root)
     root.mainloop()
