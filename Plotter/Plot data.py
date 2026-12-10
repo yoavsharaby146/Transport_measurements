@@ -347,6 +347,11 @@ class InteractivePlotter:
         self.v_x_not = tk.StringVar(value="Scientific")
         self.v_y_not = tk.StringVar(value="Scientific")
         self.v_z_not = tk.StringVar(value="Scientific")  # Notation for Color Map colorbar (Z axis)
+        # Notation for the top X2 / right Y2 axes. "Default" = behaviour before
+        # these settings existed (follows X / Y; automatic on the Dual Y right
+        # axis and on formula-based secondary axes).
+        self.v_x2_not = tk.StringVar(value="Default")
+        self.v_y2_not = tk.StringVar(value="Default")
         self.x_log = tk.BooleanVar()
         self.y_log = tk.BooleanVar()
         self.z_log = tk.BooleanVar()  # Log scale for Color Map Z (colormap/colorbar)
@@ -403,7 +408,7 @@ class InteractivePlotter:
         self.v_sec_x_forward = tk.StringVar(value="x")  # Forward transform formula (bottom -> top)
         self.v_sec_x_inverse = tk.StringVar(value="x")  # Inverse transform formula (top -> bottom)
         self.v_sec_x_label = tk.StringVar(value="")     # Label for secondary top X-axis
-        self.v_sec_x_tick_size = tk.StringVar(value="10")  # Tick font size for top X-axis
+        self.v_sec_x_tick_size = tk.StringVar(value="")    # X2 tick label size (blank = X tick size)
         self.v_sec_x_maj = tk.StringVar(value="")       # Major tick step for top X-axis
         self.v_sec_x_min_div = tk.StringVar(value="")   # Minor tick divisions for top X-axis
         self.sec_x_label_color = 'black'                 # Label color for secondary X-axis
@@ -839,14 +844,15 @@ class InteractivePlotter:
         btn_frame = ttk.Frame(control_frame)
         btn_frame.grid(row=row, column=0, columnspan=4, sticky='ew')
         row += 1
-        ttk.Button(btn_frame, text="Ranges & Data", command=self.open_ranges_dialog).grid(row=0, column=0, padx=2,
-                                                                                          pady=2, sticky='ew')
+        # All axis settings (X, Y, X2, Y2, Z) live in the Axes window;
+        # title / legend / background / grid / colorbar in Figure & Legend.
+        ttk.Button(btn_frame, text="Axes", command=self.open_axes_dialog).grid(row=0, column=0, padx=2,
+                                                                               pady=2, sticky='ew')
         ttk.Button(btn_frame, text="Styles", command=self.open_style_dialog).grid(row=0, column=1, padx=2, pady=2,
                                                                                   sticky='ew')
-        ttk.Button(btn_frame, text="Labels & Titles", command=self.open_labels_dialog).grid(row=1, column=0, padx=2,
+        ttk.Button(btn_frame, text="Figure & Legend", command=self.open_figure_dialog).grid(row=1, column=0,
+                                                                                            columnspan=2, padx=2,
                                                                                             pady=2, sticky='ew')
-        ttk.Button(btn_frame, text="Ticks & Fonts", command=self.open_ticks_dialog).grid(row=1, column=1, padx=2,
-                                                                                         pady=2, sticky='ew')
         btn_frame.columnconfigure(0, weight=1)
         btn_frame.columnconfigure(1, weight=1)
         
@@ -1293,98 +1299,264 @@ class InteractivePlotter:
 
     # --- DIALOG BUILDERS (FIXED FONTS) ---
 
-    def open_ranges_dialog(self):
-        """Open the Ranges & Data dialog with a tabbed interface."""
+    # ------------------------------------------------------------------
+    # AXES WINDOW: every axis setting in one grid (one column per axis)
+    # ------------------------------------------------------------------
+    _X2_TYPES = ["None", "Formula from X", "Data (XXY / XYXY)"]
+    _Y2_TYPES = ["None", "Formula from Y", "Data (Dual Y / XYXY)"]
+
+    def _x2_type_now(self):
+        """What the top axis currently shows (the plot type decides 'Data')."""
+        if self.plot_type.get() in ("XXY (Dual X)", "XYXY (Dual X+Y)"):
+            return self._X2_TYPES[2]
+        return self._X2_TYPES[1] if self.enable_secondary_x.get() else self._X2_TYPES[0]
+
+    def _y2_type_now(self):
+        """What the right axis currently shows (the plot type decides 'Data')."""
+        if self.plot_type.get() in ("Dual Y-Axis", "XYXY (Dual X+Y)"):
+            return self._Y2_TYPES[2]
+        return self._Y2_TYPES[1] if self.enable_secondary_y.get() else self._Y2_TYPES[0]
+
+    def open_axes_dialog(self):
+        """All axis settings in one place: a grid with one column per axis
+        (X bottom, Y left, X2 top, Y2 right, Z color bar)."""
         d, notebook, main_container, btn_container = self._create_scrollable_tabbed_dialog(
-            self.root, "Ranges & Data Transformation",
-            width_pct=0.40, height_pct=0.80, max_width=550, max_height=700,
-            min_width=450, min_height=500
+            self.root, "Axes",
+            width_pct=0.62, height_pct=0.88, max_width=900, max_height=980,
+            min_width=780, min_height=560
         )
+        dir_options = ["out", "in", "inout", "none"]
+        not_options = ["Scientific", "Plain", "Engineering"]
+        not2_options = ["Default"] + not_options
 
-        def add_entry(parent, txt, var, width=15):
-            f = ttk.Frame(parent)
-            f.pack(fill='x', pady=2)
-            ttk.Label(f, text=txt, width=width).pack(side='left')
-            ttk.Entry(f, textvariable=var).pack(side='right', expand=True, fill='x')
+        tab = ttk.Frame(notebook, padding=8)
+        notebook.add(tab, text="Axes")
+        g = ttk.Frame(tab)
+        g.pack(fill='x')
+        for c in range(1, 6):
+            g.columnconfigure(c, weight=1, uniform='axcol')
 
-        # ============================================
-        # TAB 1: Ranges & Transform
-        # ============================================
-        tab_ranges = ttk.Frame(notebook, padding=10)
-        notebook.add(tab_ranges, text="Ranges & Transform")
+        heads = [("X", "bottom"), ("Y", "left"), ("X2", "top"), ("Y2", "right"), ("Z", "color bar")]
+        for c, (h, sub) in enumerate(heads, start=1):
+            hf = ttk.Frame(g)
+            hf.grid(row=0, column=c, padx=2, pady=(0, 2))
+            ttk.Label(hf, text=h, font=('Arial', 10, 'bold')).pack()
+            ttk.Label(hf, text=sub, font=('Arial', 8), foreground='gray').pack()
 
-        ttk.Label(tab_ranges, text="Data Transformation (Divide by or Formula)", font=('Arial', 10, 'bold')).pack(pady=5)
-        ttk.Label(tab_ranges, text="Enter a number to divide, OR a formula using 'x'. Examples: x*1e-9, x/1e10, np.sqrt(x), 1/x, x**2. Supports numpy as np.",
-                  font=('Arial', 8, 'italic'), foreground='gray', wraplength=400, justify='left').pack(anchor='w', pady=(0, 5))
-        add_entry(tab_ranges, "Divide X:", self.v_x_div)
-        add_entry(tab_ranges, "Divide Y:", self.v_y_div)
-        add_entry(tab_ranges, "Divide Y2:", self.v_y2_div)
-        add_entry(tab_ranges, "Divide Z:", self.v_z_div)
-        add_entry(tab_ranges, "Divide X2:", self.v_x2_div)
+        r = [1]
 
-        ttk.Separator(tab_ranges, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_ranges, text="Axis Ranges", font=('Arial', 10, 'bold')).pack(pady=5)
-        add_entry(tab_ranges, "X Min:", self.v_x_min)
-        add_entry(tab_ranges, "X Max:", self.v_x_max)
-        add_entry(tab_ranges, "Y Min:", self.v_y_min)
-        add_entry(tab_ranges, "Y Max:", self.v_y_max)
-        add_entry(tab_ranges, "Z Min (Color):", self.v_z_min)
-        add_entry(tab_ranges, "Z Max (Color):", self.v_z_max)
+        def section(title, note=None):
+            ttk.Separator(g, orient='horizontal').grid(row=r[0], column=0, columnspan=6, sticky='ew', pady=(6, 2))
+            r[0] += 1
+            ttk.Label(g, text=title, font=('Arial', 9, 'bold')).grid(row=r[0], column=0, sticky='w')
+            if note:
+                ttk.Label(g, text=note, font=('Arial', 8, 'italic'), foreground='gray').grid(
+                    row=r[0], column=1, columnspan=5, sticky='w', padx=2)
+            r[0] += 1
 
-        ttk.Separator(tab_ranges, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_ranges, text="Secondary Axis Ranges", font=('Arial', 10, 'bold')).pack(pady=5)
-        add_entry(tab_ranges, "Y2 Min:", self.v_y2_min)
-        add_entry(tab_ranges, "Y2 Max:", self.v_y2_max)
-        ttk.Separator(tab_ranges, orient='horizontal').pack(fill='x', pady=5)
-        ttk.Label(tab_ranges, text="Dual X-Axis Ranges (XXY/XYXY)", font=('Arial', 10, 'bold')).pack(pady=5)
-        add_entry(tab_ranges, "X2 Min:", self.v_x2_min)
-        add_entry(tab_ranges, "X2 Max:", self.v_x2_max)
+        def pick_color(attr, btn):
+            c = colorchooser.askcolor(color=getattr(self, attr, None), parent=d)[1]
+            if c:
+                setattr(self, attr, c)
+                btn.config(bg=c)
+                d.lift()
 
-        # ============================================
-        # TAB 2: Axis Breaks
-        # ============================================
-        tab_breaks = ttk.Frame(notebook, padding=10)
-        notebook.add(tab_breaks, text="Axis Breaks")
+        def make_cell(cell):
+            # cell: None (n/a) | ('e', var) entry | ('c', var, values) combobox |
+            #       ('b', var) checkbox | ('t', text) note | ('col', attr) color |
+            #       ('w', builder) custom widget
+            if cell is None:
+                return ttk.Label(g, text="—", foreground='gray', anchor='center')
+            kind = cell[0]
+            if kind == 'e':
+                return ttk.Entry(g, textvariable=cell[1], width=9)
+            if kind == 'c':
+                return ttk.Combobox(g, textvariable=cell[1], values=cell[2], width=10, state='readonly')
+            if kind == 'b':
+                return ttk.Checkbutton(g, variable=cell[1])
+            if kind == 't':
+                return ttk.Label(g, text=cell[1], foreground='gray', anchor='center', font=('Arial', 8))
+            if kind == 'col':
+                b = tk.Button(g, text=" ", bg=getattr(self, cell[1]), width=6)
+                b.config(command=lambda a=cell[1], bb=b: pick_color(a, bb))
+                return b
+            if kind == 'w':
+                return cell[1]()
+            return None
 
-        ttk.Label(tab_breaks, text="Y Axis Break", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        ttk.Label(tab_breaks, text="Omit a range from the Y axis. Leave blank to disable.\nWorks with Line, Scatter, and Dual Y-Axis plots.",
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(anchor='w', pady=(0, 5))
-        bf = ttk.Frame(tab_breaks)
-        bf.pack(fill='x', pady=2)
-        ttk.Label(bf, text="Y Break:", width=10).pack(side='left')
-        ttk.Label(bf, text="Start:").pack(side='left', padx=(5, 2))
-        ttk.Entry(bf, textvariable=self.v_y_breaks[0][0], width=10).pack(side='left', padx=2)
-        ttk.Label(bf, text="End:").pack(side='left', padx=(10, 2))
-        ttk.Entry(bf, textvariable=self.v_y_breaks[0][1], width=10).pack(side='left', padx=2)
+        def row(label, cells):
+            ttk.Label(g, text=label).grid(row=r[0], column=0, sticky='w', padx=(0, 6))
+            widgets = []
+            for c, cell in enumerate(cells, start=1):
+                w = make_cell(cell)
+                if w is not None:
+                    w.grid(row=r[0], column=c, sticky='ew', padx=2, pady=1)
+                widgets.append(w)
+            r[0] += 1
+            return widgets
 
-        ttk.Separator(tab_breaks, orient='horizontal').pack(fill='x', pady=15)
+        def two_checks(t1, v1, t2, v2):
+            def build():
+                f = ttk.Frame(g)
+                ttk.Checkbutton(f, text=t1, variable=v1).pack(side='left')
+                ttk.Checkbutton(f, text=t2, variable=v2).pack(side='left')
+                return f
+            return ('w', build)
 
-        ttk.Label(tab_breaks, text="X Axis Break", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        ttk.Label(tab_breaks, text="Omit a range from the X axis. Leave blank to disable.",
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(anchor='w', pady=(0, 5))
-        bf = ttk.Frame(tab_breaks)
-        bf.pack(fill='x', pady=2)
-        ttk.Label(bf, text="X Break:", width=10).pack(side='left')
-        ttk.Label(bf, text="Start:").pack(side='left', padx=(5, 2))
-        ttk.Entry(bf, textvariable=self.v_x_breaks[0][0], width=10).pack(side='left', padx=2)
-        ttk.Label(bf, text="End:").pack(side='left', padx=(10, 2))
-        ttk.Entry(bf, textvariable=self.v_x_breaks[0][1], width=10).pack(side='left', padx=2)
+        # ---------------- TYPE (top / right axis) ----------------
+        section("TOP / RIGHT AXIS",
+                "Formula = same quantity converted (e.g. gate voltage -> carrier density). "
+                "Data = other columns/files (picked in the main panel).")
+        x2t = tk.StringVar(value=self._x2_type_now())
+        y2t = tk.StringVar(value=self._y2_type_now())
+        type_w = row("Shows", [None, None,
+                               ('c', x2t, self._X2_TYPES), ('c', y2t, self._Y2_TYPES), None])
+        x2_combo, y2_combo = type_w[2], type_w[3]
+        x2_combo.config(width=16)
+        y2_combo.config(width=16)
+        row("Formula", [None, None, ('e', self.v_sec_x_forward), ('e', self.v_sec_y_forward), None])
+        type_note = ttk.Label(g, text="", font=('Arial', 8, 'italic'), foreground='gray',
+                              wraplength=640, justify='left')
+        type_note.grid(row=r[0], column=0, columnspan=6, sticky='w', pady=(0, 2))
+        r[0] += 1
 
-        # ============================================
-        # TAB 3: Per-File Divide (Line/Scatter comparison)
-        # ============================================
+        def refresh_types():
+            x2t.set(self._x2_type_now())
+            y2t.set(self._y2_type_now())
+            pt = self.plot_type.get()
+            x2_data = pt in ("XXY (Dual X)", "XYXY (Dual X+Y)")
+            y2_data = pt in ("Dual Y-Axis", "XYXY (Dual X+Y)")
+            x2_combo.config(state='disabled' if x2_data else 'readonly')
+            y2_combo.config(state='disabled' if y2_data else 'readonly')
+            notes = ["Formula: use x (top) or y (right), e.g. x*7.2e10, 1/x, np.sqrt(x); "
+                     "the inverse is found automatically. A formula axis follows the X / Y range."]
+            if x2_data or y2_data:
+                notes.append(f"Plot type '{pt}' sets the data axis; change the plot type in the "
+                             f"main panel to use a formula axis instead.")
+            type_note.config(text="  ".join(notes))
+
+        def set_plot_type(new_pt):
+            if self.plot_type.get() != new_pt:
+                self.plot_type.set(new_pt)
+                self.on_plot_type_change(None)
+
+        def on_x2_type(_e=None):
+            v = x2t.get()
+            if v == self._X2_TYPES[2]:
+                set_plot_type("XYXY (Dual X+Y)" if self.plot_type.get() == "Dual Y-Axis" else "XXY (Dual X)")
+            else:
+                self.enable_secondary_x.set(v == self._X2_TYPES[1])
+            refresh_types()
+
+        def on_y2_type(_e=None):
+            v = y2t.get()
+            if v == self._Y2_TYPES[2]:
+                set_plot_type("XYXY (Dual X+Y)" if self.plot_type.get() == "XXY (Dual X)" else "Dual Y-Axis")
+            else:
+                self.enable_secondary_y.set(v == self._Y2_TYPES[1])
+            refresh_types()
+
+        x2_combo.bind("<<ComboboxSelected>>", on_x2_type)
+        y2_combo.bind("<<ComboboxSelected>>", on_y2_type)
+        refresh_types()
+
+        # ---------------- DATA ----------------
+        section("DATA", "Divide: a number, or a formula in x (x*1e-9, np.sqrt(x) ...). "
+                        "X2 / Y2 divide and range apply to a data axis.")
+        row("Divide / formula", [('e', self.v_x_div), ('e', self.v_y_div), ('e', self.v_x2_div),
+                                 ('e', self.v_y2_div), ('e', self.v_z_div)])
+        row("Min", [('e', self.v_x_min), ('e', self.v_y_min), ('e', self.v_x2_min),
+                    ('e', self.v_y2_min), ('e', self.v_z_min)])
+        row("Max", [('e', self.v_x_max), ('e', self.v_y_max), ('e', self.v_x2_max),
+                    ('e', self.v_y2_max), ('e', self.v_z_max)])
+        row("Log scale", [('b', self.x_log), ('b', self.y_log), ('t', "same as X"),
+                          ('t', "same as Y"), ('b', self.z_log)])
+        row("Break from", [('e', self.v_x_breaks[0][0]), ('e', self.v_y_breaks[0][0]), None, None, None])
+        row("Break to", [('e', self.v_x_breaks[0][1]), ('e', self.v_y_breaks[0][1]), None, None, None])
+
+        # ---------------- LABEL ----------------
+        section("LABEL", "Blank size = 'Default label size' below.")
+        row("Text", [('e', self.v_xlabel), ('e', self.v_ylabel), ('e', self.v_x2label),
+                     ('e', self.v_y2label), ('e', self.v_zlabel)])
+        row("Size", [('e', self.v_xlabel_size), ('e', self.v_ylabel_size), ('e', self.v_x2label_size),
+                     ('e', self.v_y2label_size), ('e', self.v_zlabel_size)])
+        row("Color", [('col', 'xlabel_color'), ('col', 'ylabel_color'), ('col', 'x2label_color'),
+                      ('col', 'y2label_color'), ('col', 'zlabel_color')])
+        row("Spacing (pad)", [('e', self.v_x_pad), ('e', self.v_y_pad), None, None, ('e', self.v_z_pad)])
+        row("Position x", [('e', self.xlabel_x), ('e', self.ylabel_x), ('e', self.x2label_x),
+                           ('e', self.y2label_x), ('e', self.zlabel_x)])
+        row("Position y", [('e', self.xlabel_y), ('e', self.ylabel_y), ('e', self.x2label_y),
+                           ('e', self.y2label_y), ('e', self.zlabel_y)])
+        row("Rotation (°)", [('e', self.xlabel_rotation), ('e', self.ylabel_rotation),
+                             ('e', self.x2label_rotation), ('e', self.y2label_rotation),
+                             ('e', self.zlabel_rotation)])
+
+        # ---------------- TICKS ----------------
+        section("TICKS", "Log scale: Major step = log base (blank = 10); Minor divs 1 = decades only.")
+        row("Major step", [('e', self.v_x_maj), ('e', self.v_y1_maj), ('e', self.v_x2_maj),
+                           ('e', self.v_y2_maj), ('e', self.v_z_maj)])
+        row("Minor divs", [('e', self.v_x_min_div), ('e', self.v_y1_min_div), ('e', self.v_x2_min_div),
+                           ('e', self.v_y2_min_div), ('e', self.v_z_min_div)])
+        row("Decimals", [('e', self.v_x_dec), ('e', self.v_y_dec), ('e', self.v_x2_dec),
+                         ('e', self.v_y2_dec), ('e', self.v_z_dec)])
+        row("Notation", [('c', self.v_x_not, not_options), ('c', self.v_y_not, not_options),
+                         ('c', self.v_x2_not, not2_options), ('c', self.v_y2_not, not2_options),
+                         ('c', self.v_z_not, not_options)])
+        row("Label size", [('e', self.v_xtick_size), ('e', self.v_ytick_size), ('e', self.v_sec_x_tick_size),
+                           ('e', self.v_y2tick_size), ('e', self.v_ztick_size)])
+        row("Color", [('col', 'xtick_color'), ('col', 'ytick_color'), ('col', 'x2tick_color'),
+                      ('col', 'y2tick_color'), ('col', 'z_tick_color')])
+        row("Label pad", [('e', self.v_x_tick_pad), ('e', self.v_y1_pad), ('e', self.v_x2_tick_pad),
+                          ('e', self.v_y2_pad), ('e', self.v_z_tick_pad)])
+        row("Direction", [('c', self.v_tick_dir_x, dir_options), ('c', self.v_tick_dir_y, dir_options),
+                          ('c', self.v_tick_dir_x2, dir_options), ('c', self.v_tick_dir_y2, dir_options),
+                          ('c', self.v_tick_dir_z, dir_options)])
+        row("Minor direction", [('c', self.v_minor_tick_dir_x, dir_options),
+                                ('c', self.v_minor_tick_dir_y, dir_options),
+                                ('c', self.v_minor_tick_dir_x2, dir_options),
+                                ('c', self.v_minor_tick_dir_y2, dir_options),
+                                ('c', self.v_minor_tick_dir_z, dir_options)])
+        row("Show ticks on", [two_checks("Bottom", self.v_x_tick_bottom, "Top", self.v_x_tick_top),
+                              two_checks("Left", self.v_y_tick_left, "Right", self.v_y_tick_right),
+                              None, None, None])
+        ttk.Label(g, text="X2 / Y2 'Default' notation = as before: follows X / Y "
+                          "(automatic on the Dual Y right axis and formula axes). "
+                          "Blank X2 / Y2 / Z label size = the X / Y tick size.",
+                  font=('Arial', 8, 'italic'), foreground='gray', wraplength=640,
+                  justify='left').grid(row=r[0], column=0, columnspan=6, sticky='w', pady=(2, 0))
+        r[0] += 1
+
+        # ---------------- GENERAL (all axes) ----------------
+        ttk.Separator(tab, orient='horizontal').pack(fill='x', pady=(8, 2))
+        ttk.Label(tab, text="ALL AXES", font=('Arial', 9, 'bold')).pack(anchor='w')
+        gen = ttk.Frame(tab)
+        gen.pack(fill='x', pady=2)
+        ttk.Label(gen, text="Default label size:").grid(row=0, column=0, sticky='w')
+        ttk.Entry(gen, textvariable=self.v_l_size, width=7).grid(row=0, column=1, sticky='w', padx=(2, 14))
+        ttk.Label(gen, text="Tick length  major:").grid(row=0, column=2, sticky='w')
+        ttk.Entry(gen, textvariable=self.v_major_tick_length, width=6).grid(row=0, column=3, sticky='w', padx=2)
+        ttk.Label(gen, text="minor:").grid(row=0, column=4, sticky='w')
+        ttk.Entry(gen, textvariable=self.v_minor_tick_length, width=6).grid(row=0, column=5, sticky='w', padx=2)
+        ttk.Checkbutton(gen, text="Use custom label positions (figure coords: 0,0 = bottom-left, 1,1 = top-right)",
+                        variable=self.use_custom_label_positions).grid(row=1, column=0, columnspan=6, sticky='w')
+        ttk.Checkbutton(gen, text="Use custom label rotation",
+                        variable=self.use_custom_rotation).grid(row=2, column=0, columnspan=6, sticky='w')
+        ttk.Label(gen, text="Y break label offset:").grid(row=3, column=0, sticky='w')
+        ttk.Entry(gen, textvariable=self.v_y_broken_offset, width=7).grid(row=3, column=1, sticky='w', padx=2)
+
+        # ---------------- PER-FILE DIVIDE ----------------
         tab_fdiv = ttk.Frame(notebook, padding=10)
         notebook.add(tab_fdiv, text="Per-File Divide")
 
         ttk.Label(tab_fdiv, text="Per-Series Divide (only what is on display)",
                   font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
         ttk.Label(tab_fdiv, text="Rows show only the files + Y axes currently selected in the main panel "
-                                 "for the active plot type. Override the global Divide X / Divide Y per series — "
-                                 "compare files measured with different scale factors on one axis.\n"
-                                 "Blank = use the global values from the 'Ranges & Transform' tab.\n"
+                                 "for the active plot type. Override the X / Y 'Divide' of the Axes tab per "
+                                 "series — compare files measured with different scale factors on one axis.\n"
+                                 "Blank = use the values from the Axes tab.\n"
                                  "Supports numbers or formulas (x*1e-9, x/1e10, np.sqrt(x)...).\n"
                                  "Applies to Line, Scatter, Dual Y-Axis (left Y), XXY and XYXY (bottom-left).",
-                  font=('Arial', 8, 'italic'), foreground='gray', wraplength=400,
+                  font=('Arial', 8, 'italic'), foreground='gray', wraplength=600,
                   justify='left').pack(anchor='w', pady=(0, 5))
 
         def _up_div(key, axis, var):
@@ -1410,9 +1582,7 @@ class InteractivePlotter:
             xv.trace("w", lambda n, i, m, k=key, v=xv: _up_div(k, "x", v))
             yv.trace("w", lambda n, i, m, k=key, v=yv: _up_div(k, "y", v))
 
-        # ============================================
-        # Button frame at bottom (pinned — provided by helper)
-        # ============================================
+        # ---------------- buttons ----------------
         btn_width = 12
         ttk.Button(btn_container, text="Update Plot", command=self.update_plot, width=btn_width).pack(
             side='left', expand=True, fill='x', padx=2)
@@ -1423,323 +1593,123 @@ class InteractivePlotter:
         ttk.Button(btn_container, text="Reset Ranges", command=self.reset_ranges, width=btn_width).pack(
             side='left', expand=True, fill='x', padx=2)
 
-    def open_labels_dialog(self):
-        """Open the Labels & Titles dialog with a tabbed interface."""
-        # Create dialog window (tabbed + scrollable, button bar pinned at bottom)
+    # ------------------------------------------------------------------
+    # FIGURE & LEGEND WINDOW: everything that is not an axis
+    # ------------------------------------------------------------------
+    def open_figure_dialog(self):
+        """Title, fonts, legend, backgrounds, grid and colorbar placement."""
         d, notebook, main_container, btn_container = self._create_scrollable_tabbed_dialog(
-            self.root, "Labels, Titles & Colors",
-            width_pct=0.45, height_pct=0.80, max_width=650, max_height=850,
-            min_width=500, min_height=600
+            self.root, "Figure & Legend",
+            width_pct=0.42, height_pct=0.75, max_width=600, max_height=760,
+            min_width=480, min_height=480
         )
-        
-        # Helper functions
-        def add_entry(parent, txt, var, width=15):
+
+        def add_entry(parent, txt, var, width=18):
             f = ttk.Frame(parent)
             f.pack(fill='x', pady=2)
             ttk.Label(f, text=txt, width=width).pack(side='left')
             ttk.Entry(f, textvariable=var).pack(side='right', expand=True, fill='x')
-        
-        def add_pos_entry(parent, label, x_var, y_var):
-            """Add X/Y position entry pair."""
-            f = ttk.Frame(parent)
-            f.pack(fill='x', pady=2)
-            ttk.Label(f, text=label, width=12).pack(side='left')
-            ttk.Label(f, text="X:").pack(side='left', padx=(5, 2))
-            ttk.Entry(f, textvariable=x_var, width=8).pack(side='left', padx=2)
-            ttk.Label(f, text="Y:").pack(side='left', padx=(10, 2))
-            ttk.Entry(f, textvariable=y_var, width=8).pack(side='left', padx=2)
-        
-        def add_rot_entry(parent, label, var):
-            """Add rotation entry with degree symbol."""
-            f = ttk.Frame(parent)
-            f.pack(fill='x', pady=2)
-            ttk.Label(f, text=label, width=15).pack(side='left')
-            ttk.Entry(f, textvariable=var, width=8).pack(side='left', padx=2)
-            ttk.Label(f, text="°").pack(side='left')
-        
+
         def choose_col(attr, btn):
-            c = colorchooser.askcolor(parent=d)[1]
+            c = colorchooser.askcolor(color=getattr(self, attr, None), parent=d)[1]
             if c:
                 setattr(self, attr, c)
                 btn.config(bg=c)
                 d.lift()
-        
-        def add_col(parent, txt, attr, default):
+
+        def add_col(parent, txt, attr):
             f = ttk.Frame(parent)
             f.pack(fill='x', pady=2)
             ttk.Label(f, text=txt, width=18).pack(side='left')
-            b = tk.Button(f, text=" ", bg=default, width=8)
+            b = tk.Button(f, text=" ", bg=getattr(self, attr), width=8)
             b.config(command=lambda: choose_col(attr, b))
             b.pack(side='right')
-        
-        # ============================================
-        # TAB 1: Text Content
-        # ============================================
-        tab_text = ttk.Frame(notebook, padding=10)
-        notebook.add(tab_text, text="Text Content")
-        
-        ttk.Label(tab_text, text="Plot Labels & Title", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_entry(tab_text, "Plot Title:", self.v_title)
-        add_entry(tab_text, "X Label:", self.v_xlabel)
-        add_entry(tab_text, "Y Label:", self.v_ylabel)
-        add_entry(tab_text, "Y2 Label:", self.v_y2label)
-        add_entry(tab_text, "Z Label (Color):", self.v_zlabel)
-        add_entry(tab_text, "X2 Label (Top):", self.v_x2label)
-        
-        ttk.Separator(tab_text, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_text, text="Legend Text", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_entry(tab_text, "Legend (csv):", self.v_legend, width=15)
-        ttk.Checkbutton(tab_text, text="Show Legend", variable=self.show_legend).pack(pady=2, anchor='w')
-        
-        ttk.Separator(tab_text, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_text, text="Label Spacing (Padding)", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_entry(tab_text, "X Pad:", self.v_x_pad)
-        add_entry(tab_text, "Y Pad:", self.v_y_pad)
-        add_entry(tab_text, "Y Broken Offset:", self.v_y_broken_offset)
-        add_entry(tab_text, "Z Pad:", self.v_z_pad)
-        
-        # ============================================
-        # TAB 2: Colors
-        # ============================================
-        tab_colors = ttk.Frame(notebook, padding=10)
-        notebook.add(tab_colors, text="Colors")
-        
-        ttk.Label(tab_colors, text="Label Colors", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_col(tab_colors, "Title Color:", "title_color", self.title_color)
-        add_col(tab_colors, "X Label Color:", "xlabel_color", self.xlabel_color)
-        add_col(tab_colors, "Y Label Color:", "ylabel_color", self.ylabel_color)
-        add_col(tab_colors, "Y2 Label Color:", "y2label_color", self.y2label_color)
-        add_col(tab_colors, "Z Label Color:", "zlabel_color", self.zlabel_color)
-        add_col(tab_colors, "X2 Label Color:", "x2label_color", self.x2label_color)
-        
-        ttk.Separator(tab_colors, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_colors, text="Tick Colors", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_col(tab_colors, "X Tick Color:", "xtick_color", self.xtick_color)
-        add_col(tab_colors, "Y Tick Color:", "ytick_color", self.ytick_color)
-        add_col(tab_colors, "Y2 Tick Color:", "y2tick_color", self.y2tick_color)
-        add_col(tab_colors, "X2 Tick Color:", "x2tick_color", self.x2tick_color)
-        add_col(tab_colors, "Z Tick Color:", "z_tick_color", self.z_tick_color)
-        
-        ttk.Separator(tab_colors, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_colors, text="Background Colors", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_col(tab_colors, "Plot Background:", "plot_bg_color", self.plot_bg_color)
-        add_col(tab_colors, "Figure Background:", "fig_bg_color", self.fig_bg_color)
-        
-        ttk.Separator(tab_colors, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_colors, text="Legend Colors", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_col(tab_colors, "Legend Fill:", "legend_fill_color", self.legend_fill_color)
-        add_col(tab_colors, "Legend Frame:", "legend_frame_color", self.legend_frame_color)
-        
-        # ============================================
-        # TAB 3: Positions
-        # ============================================
-        tab_positions = ttk.Frame(notebook, padding=10)
-        notebook.add(tab_positions, text="Positions")
-        
-        ttk.Checkbutton(tab_positions, text="Use Custom Label Positions", 
-                        variable=self.use_custom_label_positions).pack(pady=5, anchor='w')
-        ttk.Label(tab_positions, text="Figure coordinates: (0,0) = bottom-left, (1,1) = top-right", 
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(0, 10), anchor='w')
-        
-        ttk.Label(tab_positions, text="Title Position", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_pos_entry(tab_positions, "Title:", self.title_x, self.title_y)
-        
-        ttk.Separator(tab_positions, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_positions, text="X Label Position", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_pos_entry(tab_positions, "X Label:", self.xlabel_x, self.xlabel_y)
-        
-        ttk.Separator(tab_positions, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_positions, text="Y Label Position", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_pos_entry(tab_positions, "Y Label:", self.ylabel_x, self.ylabel_y)
-        
-        ttk.Separator(tab_positions, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_positions, text="Y2 Label Position (Dual Y-Axis / Secondary Y)", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_pos_entry(tab_positions, "Y2 Label:", self.y2label_x, self.y2label_y)
-        
-        ttk.Separator(tab_positions, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_positions, text="Z Label Position (Color Map)", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_pos_entry(tab_positions, "Z Label:", self.zlabel_x, self.zlabel_y)
-        
-        ttk.Separator(tab_positions, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_positions, text="X2 Label Position (XXY/XYXY / Secondary X)", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_pos_entry(tab_positions, "X2 Label:", self.x2label_x, self.x2label_y)
-        
-        # ============================================
-        # TAB 4: Rotation
-        # ============================================
-        tab_rotation = ttk.Frame(notebook, padding=10)
-        notebook.add(tab_rotation, text="Rotation")
-        
-        ttk.Checkbutton(tab_rotation, text="Use Custom Text Rotation", 
-                        variable=self.use_custom_rotation).pack(pady=5, anchor='w')
-        ttk.Label(tab_rotation, text="Rotation angle in degrees (0 = horizontal, 90 = vertical)", 
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(0, 10), anchor='w')
-        
-        ttk.Label(tab_rotation, text="Title Rotation", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_rot_entry(tab_rotation, "Title Rotation:", self.title_rotation)
-        
-        ttk.Separator(tab_rotation, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_rotation, text="X Label Rotation", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_rot_entry(tab_rotation, "X Label Rotation:", self.xlabel_rotation)
-        
-        ttk.Separator(tab_rotation, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_rotation, text="Y Label Rotation", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_rot_entry(tab_rotation, "Y Label Rotation:", self.ylabel_rotation)
-        ttk.Label(tab_rotation, text="(Default: 90° = vertical, reading bottom-to-top)", 
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(0, 5), anchor='w')
-        
-        ttk.Separator(tab_rotation, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_rotation, text="Y2 Label Rotation (Dual Y-Axis / Secondary Y)", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_rot_entry(tab_rotation, "Y2 Label Rotation:", self.y2label_rotation)
-        ttk.Label(tab_rotation, text="(Default: 90° = vertical, reading bottom-to-top)", 
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(0, 5), anchor='w')
-        
-        ttk.Separator(tab_rotation, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_rotation, text="Z Label Rotation (Color Map)", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_rot_entry(tab_rotation, "Z Label Rotation:", self.zlabel_rotation)
-        ttk.Label(tab_rotation, text="(Default: 90° = vertical, for colorbar label)", 
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(0, 5), anchor='w')
-        
-        ttk.Separator(tab_rotation, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_rotation, text="X2 Label Rotation (XXY/XYXY / Secondary X)", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_rot_entry(tab_rotation, "X2 Label Rotation:", self.x2label_rotation)
-        ttk.Label(tab_rotation, text="(Default: 0° = horizontal, for top X2 axis label)",
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(0, 5), anchor='w')
-        
-        # ============================================
-        # TAB 5: Legend
-        # ============================================
+
+        # ---- Title & Font ----
+        tab_title = ttk.Frame(notebook, padding=10)
+        notebook.add(tab_title, text="Title & Font")
+        ttk.Label(tab_title, text="Title", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
+        add_entry(tab_title, "Plot Title:", self.v_title)
+        add_entry(tab_title, "Title Size:", self.v_t_size)
+        add_col(tab_title, "Title Color:", "title_color")
+        ttk.Checkbutton(tab_title, text="Use custom label positions (also in the Axes window)",
+                        variable=self.use_custom_label_positions).pack(pady=(6, 0), anchor='w')
+        pf = ttk.Frame(tab_title)
+        pf.pack(fill='x', pady=2)
+        ttk.Label(pf, text="Title Position", width=18).pack(side='left')
+        ttk.Label(pf, text="X:").pack(side='left', padx=(5, 2))
+        ttk.Entry(pf, textvariable=self.title_x, width=8).pack(side='left', padx=2)
+        ttk.Label(pf, text="Y:").pack(side='left', padx=(10, 2))
+        ttk.Entry(pf, textvariable=self.title_y, width=8).pack(side='left', padx=2)
+        ttk.Checkbutton(tab_title, text="Use custom label rotation (also in the Axes window)",
+                        variable=self.use_custom_rotation).pack(pady=(6, 0), anchor='w')
+        add_entry(tab_title, "Title Rotation (°):", self.title_rotation)
+
+        ttk.Separator(tab_title, orient='horizontal').pack(fill='x', pady=10)
+        ttk.Label(tab_title, text="Font (all text)", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
+        ttk.Label(tab_title, text="(Type in the font dropdown to search/filter fonts)",
+                  font=('Arial', 8, 'italic'), foreground='gray').pack(anchor='w')
+        f_fam = ttk.Frame(tab_title)
+        f_fam.pack(fill='x', pady=2)
+        ttk.Label(f_fam, text="Font Family:", width=18).pack(side='left')
+        from matplotlib.font_manager import fontManager
+        available_fonts = sorted(set([f.name for f in fontManager.ttflist]))
+        font_combo = ttk.Combobox(f_fam, textvariable=self.v_font_fam, values=available_fonts, width=25)
+        font_combo.pack(side='right')
+        self._setup_autocomplete_combobox(font_combo, available_fonts, d)
+
+        # ---- Legend ----
         tab_legend = ttk.Frame(notebook, padding=10)
         notebook.add(tab_legend, text="Legend")
-        
-        ttk.Label(tab_legend, text="Legend Layout", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        
-        # Legend columns
+        ttk.Checkbutton(tab_legend, text="Show Legend", variable=self.show_legend).pack(pady=2, anchor='w')
+        add_entry(tab_legend, "Legend text (csv):", self.v_legend)
+        add_entry(tab_legend, "Legend Size:", self.v_leg_size)
         col_frame = ttk.Frame(tab_legend)
         col_frame.pack(fill='x', pady=2)
-        ttk.Label(col_frame, text="Legend Columns:", width=15).pack(side='left')
-        col_combo = ttk.Combobox(col_frame, textvariable=self.legend_columns, 
-                                  values=["1", "2", "3", "4", "5", "6", "7", "8"], width=10, state='readonly')
-        col_combo.pack(side='left')
-        
-        # Legend position
+        ttk.Label(col_frame, text="Legend Columns:", width=18).pack(side='left')
+        ttk.Combobox(col_frame, textvariable=self.legend_columns,
+                     values=["1", "2", "3", "4", "5", "6", "7", "8"], width=10, state='readonly').pack(side='left')
         pos_frame = ttk.Frame(tab_legend)
-        pos_frame.pack(fill='x', pady=5)
-        ttk.Label(pos_frame, text="Position:", width=15).pack(side='left')
-        pos_combo = ttk.Combobox(pos_frame, textvariable=self.legend_position,
-                                  values=["Best", "Upper Right", "Upper Left", "Lower Right", "Lower Left",
-                                          "Center Left", "Center Right", "Lower Center", "Upper Center", "Center",
-                                          "Outside Right", "Outside Bottom"],
-                                  width=18, state='readonly')
-        pos_combo.pack(side='left')
-        
+        pos_frame.pack(fill='x', pady=2)
+        ttk.Label(pos_frame, text="Position:", width=18).pack(side='left')
+        ttk.Combobox(pos_frame, textvariable=self.legend_position,
+                     values=["Best", "Upper Right", "Upper Left", "Lower Right", "Lower Left",
+                             "Center Left", "Center Right", "Lower Center", "Upper Center", "Center",
+                             "Outside Right", "Outside Bottom"],
+                     width=18, state='readonly').pack(side='left')
+        ttk.Checkbutton(tab_legend, text="Draggable Legend (click & drag to reposition)",
+                        variable=self.legend_draggable).pack(pady=4, anchor='w')
         ttk.Separator(tab_legend, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_legend, text="Legend Interaction", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        ttk.Checkbutton(tab_legend, text="Draggable Legend (click & drag to reposition)", 
-                        variable=self.legend_draggable).pack(pady=2, anchor='w')
-        
-        # ============================================
-        # TAB 6: Secondary X-Axis (Top Axis)
-        # ============================================
-        tab_sec_x = ttk.Frame(notebook, padding=10)
-        notebook.add(tab_sec_x, text="Secondary X")
-        
-        ttk.Label(tab_sec_x, text="Secondary Top X-Axis", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        ttk.Checkbutton(tab_sec_x, text="Enable Secondary Top X-Axis", 
-                        variable=self.enable_secondary_x).pack(pady=5, anchor='w')
-        
-        ttk.Separator(tab_sec_x, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_sec_x, text="Transformation Formulas", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        ttk.Label(tab_sec_x, text="Use 'x' as the variable. Examples: x / 1e10, x * 4.1357e-15, 1 / x",
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(0, 5), anchor='w')
-        ttk.Label(tab_sec_x, text="Supports numpy as np: np.sqrt(x), np.log10(x), x**2, etc.",
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(0, 10), anchor='w')
-        
-        add_entry(tab_sec_x, "Transform:", self.v_sec_x_forward, width=12)
-        ttk.Label(tab_sec_x, text="Inverse auto-derived for: x*K, x/K, x+K, x-K, 1/x, x**K, np.sqrt, np.log10, etc.",
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(2, 5), anchor='w')
-        
-        ttk.Separator(tab_sec_x, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_sec_x, text="Top Axis Label", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_entry(tab_sec_x, "Top X Label:", self.v_sec_x_label, width=15)
-        
-        # Label color for secondary X-axis
-        add_col(tab_sec_x, "Top X Label Color:", "sec_x_label_color", self.sec_x_label_color)
-        
-        ttk.Separator(tab_sec_x, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_sec_x, text="Top Axis Tick Settings", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        
-        f_sz = ttk.Frame(tab_sec_x)
-        f_sz.pack(fill='x', pady=2)
-        ttk.Label(f_sz, text="Tick Font Size:", width=15).pack(side='left')
-        ttk.Entry(f_sz, textvariable=self.v_sec_x_tick_size, width=10).pack(side='left', padx=2)
-        
-        f_maj = ttk.Frame(tab_sec_x)
-        f_maj.pack(fill='x', pady=2)
-        ttk.Label(f_maj, text="Major Tick Step:", width=15).pack(side='left')
-        ttk.Entry(f_maj, textvariable=self.v_sec_x_maj, width=10).pack(side='left', padx=2)
-        ttk.Label(f_maj, text="(blank = auto)", font=('Arial', 8, 'italic'), foreground='gray').pack(side='left', padx=5)
-        
-        f_min = ttk.Frame(tab_sec_x)
-        f_min.pack(fill='x', pady=2)
-        ttk.Label(f_min, text="Minor Divisions:", width=15).pack(side='left')
-        ttk.Entry(f_min, textvariable=self.v_sec_x_min_div, width=10).pack(side='left', padx=2)
-        ttk.Label(f_min, text="(blank = auto)", font=('Arial', 8, 'italic'), foreground='gray').pack(side='left', padx=5)
+        add_col(tab_legend, "Legend Fill:", "legend_fill_color")
+        add_col(tab_legend, "Legend Frame:", "legend_frame_color")
+        add_entry(tab_legend, "Legend Fill Alpha:", self.legend_fill_alpha)
 
-        # ============================================
-        # TAB 7: Secondary Y-Axis (Right Axis)
-        # ============================================
-        tab_sec_y = ttk.Frame(notebook, padding=10)
-        notebook.add(tab_sec_y, text="Secondary Y")
+        # ---- Background & Grid ----
+        tab_bg = ttk.Frame(notebook, padding=10)
+        notebook.add(tab_bg, text="Background & Grid")
+        ttk.Label(tab_bg, text="Background (alpha: 0 = transparent, 1 = opaque)",
+                  font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
+        add_col(tab_bg, "Plot Background:", "plot_bg_color")
+        add_entry(tab_bg, "Plot Background Alpha:", self.plot_bg_alpha, width=22)
+        add_col(tab_bg, "Figure Background:", "fig_bg_color")
+        add_entry(tab_bg, "Figure Background Alpha:", self.fig_bg_alpha, width=22)
+        ttk.Separator(tab_bg, orient='horizontal').pack(fill='x', pady=10)
+        ttk.Label(tab_bg, text="Grid", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
+        grid_frame = ttk.Frame(tab_bg)
+        grid_frame.pack(fill='x', pady=2)
+        ttk.Checkbutton(grid_frame, text="Major Grid", variable=self.show_major_grid).grid(row=0, column=0, sticky='w', padx=5)
+        ttk.Checkbutton(grid_frame, text="Minor Grid", variable=self.show_minor_grid).grid(row=0, column=1, sticky='w', padx=5)
+        add_entry(tab_bg, "Grid Alpha:", self.v_grid_alpha)
+        add_entry(tab_bg, "Grid Width:", self.v_grid_linewidth)
+        g_ls_frame = ttk.Frame(tab_bg)
+        g_ls_frame.pack(fill='x', pady=2)
+        ttk.Label(g_ls_frame, text="Grid Style:", width=18).pack(side='left')
+        ttk.Combobox(g_ls_frame, textvariable=self.v_grid_linestyle,
+                     values=['-', '--', ':', '-.'], width=8, state='readonly').pack(side='left', padx=2)
 
-        ttk.Label(tab_sec_y, text="Secondary Right Y-Axis", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        ttk.Checkbutton(tab_sec_y, text="Enable Secondary Right Y-Axis",
-                        variable=self.enable_secondary_y).pack(pady=5, anchor='w')
-
-        ttk.Separator(tab_sec_y, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_sec_y, text="Transformation Formulas", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        ttk.Label(tab_sec_y, text="Use 'y' as the variable. Examples: y / 1e10, y * 4.1357e-15, 1 / y",
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(0, 5), anchor='w')
-        ttk.Label(tab_sec_y, text="Supports numpy as np: np.sqrt(y), np.log10(y), y**2, etc.",
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(0, 10), anchor='w')
-
-        add_entry(tab_sec_y, "Transform:", self.v_sec_y_forward, width=12)
-        ttk.Label(tab_sec_y, text="Inverse auto-derived for: y*K, y/K, y+K, y-K, 1/y, y**K, np.sqrt, np.log10, etc.",
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(2, 5), anchor='w')
-
-        ttk.Separator(tab_sec_y, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_sec_y, text="Right Axis Label", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        add_entry(tab_sec_y, "Right Y Label:", self.v_sec_y_label, width=15)
-
-        # Label color for secondary Y-axis
-        add_col(tab_sec_y, "Right Y Label Color:", "sec_y_label_color", self.sec_y_label_color)
-
-        ttk.Separator(tab_sec_y, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_sec_y, text="Right Axis Tick Settings", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-
-        f_sz_y = ttk.Frame(tab_sec_y)
-        f_sz_y.pack(fill='x', pady=2)
-        ttk.Label(f_sz_y, text="Tick Font Size:", width=15).pack(side='left')
-        ttk.Entry(f_sz_y, textvariable=self.v_sec_y_tick_size, width=10).pack(side='left', padx=2)
-
-        f_maj_y = ttk.Frame(tab_sec_y)
-        f_maj_y.pack(fill='x', pady=2)
-        ttk.Label(f_maj_y, text="Major Tick Step:", width=15).pack(side='left')
-        ttk.Entry(f_maj_y, textvariable=self.v_sec_y_maj, width=10).pack(side='left', padx=2)
-        ttk.Label(f_maj_y, text="(blank = auto)", font=('Arial', 8, 'italic'), foreground='gray').pack(side='left', padx=5)
-
-        f_min_y = ttk.Frame(tab_sec_y)
-        f_min_y.pack(fill='x', pady=2)
-        ttk.Label(f_min_y, text="Minor Divisions:", width=15).pack(side='left')
-        ttk.Entry(f_min_y, textvariable=self.v_sec_y_min_div, width=10).pack(side='left', padx=2)
-        ttk.Label(f_min_y, text="(blank = auto)", font=('Arial', 8, 'italic'), foreground='gray').pack(side='left', padx=5)
-
-        # ============================================
-        # TAB 8: Colorbar Placement
-        # ============================================
+        # ---- Colorbar ----
         tab_cbar = ttk.Frame(notebook, padding=10)
         notebook.add(tab_cbar, text="Colorbar")
-
         ttk.Label(tab_cbar, text="Colorbar Placement (Color Map)", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
         loc_frame = ttk.Frame(tab_cbar)
         loc_frame.pack(fill='x', pady=2)
@@ -1749,235 +1719,15 @@ class InteractivePlotter:
                      state='readonly').pack(side='left', padx=4)
         ttk.Label(tab_cbar, text="Top/Bottom = horizontal colorbar (Z ticks/label move to its long axis).\n"
                                  "Fraction reserves part of the plot area for the bar; Shrink shortens it; "
-                                 "Aspect sets length/width.",
-                  font=('Arial', 8, 'italic'), foreground='gray', wraplength=400,
+                                 "Aspect sets length/width. Z axis label & ticks: Axes window.",
+                  font=('Arial', 8, 'italic'), foreground='gray', wraplength=420,
                   justify='left').pack(anchor='w', pady=(2, 8))
-
         ttk.Label(tab_cbar, text="Size (blank = matplotlib default)", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
         add_entry(tab_cbar, "Fraction (0.15):", self.v_cbar_fraction)
         add_entry(tab_cbar, "Pad (0.02):", self.v_cbar_pad)
         add_entry(tab_cbar, "Shrink (1.0):", self.v_cbar_shrink)
         add_entry(tab_cbar, "Aspect (20):", self.v_cbar_aspect)
 
-        # ============================================
-        # TAB 9: Transparency
-        # ============================================
-        tab_transparency = ttk.Frame(notebook, padding=10)
-        notebook.add(tab_transparency, text="Transparency")
-        
-        ttk.Label(tab_transparency, text="Alpha Values (0.0 - 1.0)", font=('Arial', 10, 'bold')).pack(pady=5, anchor='w')
-        ttk.Label(tab_transparency, text="0 = fully transparent, 1 = fully opaque", 
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(0, 10), anchor='w')
-        
-        add_entry(tab_transparency, "Plot Background Alpha:", self.plot_bg_alpha)
-        add_entry(tab_transparency, "Figure Background Alpha:", self.fig_bg_alpha)
-        add_entry(tab_transparency, "Legend Fill Alpha:", self.legend_fill_alpha)
-
-        # ============================================
-        # Button frame at bottom (pinned — provided by helper)
-        # ============================================
-        btn_width = 12
-        ttk.Button(btn_container, text="Update Plot", command=self.update_plot, width=btn_width).pack(
-            side='left', expand=True, fill='x', padx=2)
-        ttk.Button(btn_container, text="OK", command=lambda: [self.update_plot(), d.destroy()], width=btn_width).pack(
-            side='left', expand=True, fill='x', padx=2)
-        ttk.Button(btn_container, text="Cancel", command=d.destroy, width=btn_width).pack(
-            side='left', expand=True, fill='x', padx=2)
-
-    def open_ticks_dialog(self):
-        """Open the Ticks & Fonts dialog with a tabbed interface."""
-        d, notebook, main_container, btn_container = self._create_scrollable_tabbed_dialog(
-            self.root, "Ticks & Fonts",
-            width_pct=0.45, height_pct=0.80, max_width=600, max_height=700,
-            min_width=500, min_height=500
-        )
-        
-        dir_options = ["out", "in", "inout", "none"]
-
-        # ============================================
-        # TAB 1: Tick Control
-        # ============================================
-        tab_tick = ttk.Frame(notebook, padding=10)
-        notebook.add(tab_tick, text="Tick Control")
-        
-        ttk.Label(tab_tick, text="Tick Step & Padding", font=('Arial', 10, 'bold')).pack(pady=5)
-
-        gf = ttk.Frame(tab_tick)
-        gf.pack(fill='x')
-        ttk.Label(gf, text="Axis", width=8, font=('Arial', 10, 'bold')).grid(row=0, column=0)
-        ttk.Label(gf, text="Maj Step", width=10, font=('Arial', 10, 'bold')).grid(row=0, column=1)
-        ttk.Label(gf, text="Min Divs", width=10, font=('Arial', 10, 'bold')).grid(row=0, column=2)
-        ttk.Label(gf, text="Pad", width=10, font=('Arial', 10, 'bold')).grid(row=0, column=3)
-        ttk.Label(gf, text="Dec", width=6, font=('Arial', 10, 'bold')).grid(row=0, column=4)
-
-        def add_t_row(txt, v_maj, v_min, v_pad, v_dec, r):
-            ttk.Label(gf, text=txt).grid(row=r, column=0)
-            ttk.Entry(gf, textvariable=v_maj, width=10).grid(row=r, column=1, padx=2)
-            ttk.Entry(gf, textvariable=v_min, width=10).grid(row=r, column=2, padx=2)
-            ttk.Entry(gf, textvariable=v_pad, width=10).grid(row=r, column=3, padx=2)
-            ttk.Entry(gf, textvariable=v_dec, width=6).grid(row=r, column=4, padx=2)
-
-        add_t_row("X", self.v_x_maj, self.v_x_min_div, self.v_x_tick_pad, self.v_x_dec, 1)
-        add_t_row("X2 (Top)", self.v_x2_maj, self.v_x2_min_div, self.v_x2_tick_pad, self.v_x2_dec, 2)
-        add_t_row("Y1 (Left)", self.v_y1_maj, self.v_y1_min_div, self.v_y1_pad, self.v_y_dec, 3)
-        add_t_row("Y2 (Right)", self.v_y2_maj, self.v_y2_min_div, self.v_y2_pad, self.v_y2_dec, 4)
-        add_t_row("Z (Color)", self.v_z_maj, self.v_z_min_div, self.v_z_tick_pad, self.v_z_dec, 5)
-
-        ttk.Separator(tab_tick, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_tick, text="Notation", font=('Arial', 10, 'bold')).pack(pady=5)
-        f_not = ttk.Frame(tab_tick)
-        f_not.pack(fill='x')
-        ttk.Label(f_not, text="X Notation:").pack(side='left')
-        ttk.Combobox(f_not, textvariable=self.v_x_not, values=["Scientific", "Plain", "Engineering"], width=15,
-                      state='readonly').pack(side='left', padx=5)
-        ttk.Label(f_not, text="Y Notation:").pack(side='left')
-        ttk.Combobox(f_not, textvariable=self.v_y_not, values=["Scientific", "Plain", "Engineering"], width=15,
-                      state='readonly').pack(side='left', padx=5)
-
-        f_not2 = ttk.Frame(tab_tick)
-        f_not2.pack(fill='x', pady=(2, 0))
-        ttk.Label(f_not2, text="Z Notation:").pack(side='left')
-        ttk.Combobox(f_not2, textvariable=self.v_z_not, values=["Scientific", "Plain", "Engineering"], width=15,
-                      state='readonly').pack(side='left', padx=5)
-        ttk.Label(f_not2, text="(Z = Color Map colorbar)", font=('Arial', 8, 'italic'),
-                  foreground='gray').pack(side='left', padx=5)
-
-        ttk.Label(tab_tick,
-                  text="Log-scale tick control: 'Maj Step' = log base (e.g. 2 or 10; blank = 10). "
-                       "'Min Divs' = 1 means decades only, blank/other = auto sub-ticks. "
-                       "Notation 'Plain' gives plain numbers (1, 100, 1e4 shown as 10000) instead of 10^k.",
-                  font=('Arial', 8, 'italic'), foreground='gray', wraplength=420,
-                  justify='left').pack(anchor='w', pady=(4, 0))
-
-        # ============================================
-        # TAB 2: Font Settings
-        # ============================================
-        tab_font = ttk.Frame(notebook, padding=10)
-        notebook.add(tab_font, text="Font Settings")
-
-        ttk.Label(tab_font, text="Font Settings", font=('Arial', 10, 'bold')).pack(pady=5)
-        ttk.Label(tab_font, text="(Type in the font dropdown to search/filter fonts)",
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(0, 5))
-
-        f_fam = ttk.Frame(tab_font)
-        f_fam.pack(fill='x', pady=2)
-        ttk.Label(f_fam, text="Font Family:").pack(side='left')
-        from matplotlib.font_manager import fontManager
-        available_fonts = sorted(set([f.name for f in fontManager.ttflist]))
-        font_combo = ttk.Combobox(f_fam, textvariable=self.v_font_fam,
-                                   values=available_fonts, width=25)
-        font_combo.pack(side='right')
-        self._setup_autocomplete_combobox(font_combo, available_fonts, d)
-
-        def add_sz(parent, txt, var):
-            f = ttk.Frame(parent)
-            f.pack(fill='x', pady=2)
-            ttk.Label(f, text=txt).pack(side='left')
-            ttk.Entry(f, textvariable=var, width=10).pack(side='right')
-
-        add_sz(tab_font, "Title Size:", self.v_t_size)
-        add_sz(tab_font, "Axis Label Size:", self.v_l_size)
-        add_sz(tab_font, "X Label Size:", self.v_xlabel_size)
-        add_sz(tab_font, "Y Label Size:", self.v_ylabel_size)
-        add_sz(tab_font, "Y2 Label Size:", self.v_y2label_size)
-        add_sz(tab_font, "X2 Label Size:", self.v_x2label_size)
-        add_sz(tab_font, "Z Label Size:", self.v_zlabel_size)
-        add_sz(tab_font, "Legend Size:", self.v_leg_size)
-        add_sz(tab_font, "X Tick Size:", self.v_xtick_size)
-        add_sz(tab_font, "Y Tick Size:", self.v_ytick_size)
-        add_sz(tab_font, "Y2 Tick Size:", self.v_y2tick_size)
-        add_sz(tab_font, "Z Tick Size:", self.v_ztick_size)
-        add_sz(tab_font, "X2 Tick Size:", self.v_sec_x_tick_size)
-        add_sz(tab_font, "Y2 Tick Size (Sec. Y):", self.v_sec_y_tick_size)
-        ttk.Label(tab_font, text="(per-axis sizes: blank = use the global 'Axis Label Size' / 'Y Tick Size')",
-                  font=('Arial', 8, 'italic'), foreground='gray').pack(pady=(2, 0))
-
-        # ============================================
-        # TAB 3: Tick Appearance
-        # ============================================
-        tab_appear = ttk.Frame(notebook, padding=10)
-        notebook.add(tab_appear, text="Tick Appearance")
-
-        ttk.Label(tab_appear, text="Major Tick Direction:", font=('Arial', 9, 'bold')).pack(anchor='w', pady=(5, 2))
-        dir_frame = ttk.Frame(tab_appear)
-        dir_frame.pack(fill='x', pady=2)
-        ttk.Label(dir_frame, text="X:", width=8).grid(row=0, column=0)
-        ttk.Combobox(dir_frame, textvariable=self.v_tick_dir_x, values=dir_options, width=8, state='readonly').grid(row=0, column=1, padx=2)
-        ttk.Label(dir_frame, text="Y:", width=8).grid(row=0, column=2)
-        ttk.Combobox(dir_frame, textvariable=self.v_tick_dir_y, values=dir_options, width=8, state='readonly').grid(row=0, column=3, padx=2)
-        ttk.Label(dir_frame, text="Y2:", width=8).grid(row=1, column=0)
-        ttk.Combobox(dir_frame, textvariable=self.v_tick_dir_y2, values=dir_options, width=8, state='readonly').grid(row=1, column=1, padx=2)
-        ttk.Label(dir_frame, text="Z:", width=8).grid(row=1, column=2)
-        ttk.Combobox(dir_frame, textvariable=self.v_tick_dir_z, values=dir_options, width=8, state='readonly').grid(row=1, column=3, padx=2)
-        ttk.Label(dir_frame, text="X2:", width=8).grid(row=2, column=0)
-        ttk.Combobox(dir_frame, textvariable=self.v_tick_dir_x2, values=dir_options, width=8, state='readonly').grid(row=2, column=1, padx=2)
-
-        ttk.Label(tab_appear, text="Minor Tick Direction:", font=('Arial', 9, 'bold')).pack(anchor='w', pady=(10, 2))
-        mdir_frame = ttk.Frame(tab_appear)
-        mdir_frame.pack(fill='x', pady=2)
-        ttk.Label(mdir_frame, text="X:", width=8).grid(row=0, column=0)
-        ttk.Combobox(mdir_frame, textvariable=self.v_minor_tick_dir_x, values=dir_options, width=8, state='readonly').grid(row=0, column=1, padx=2)
-        ttk.Label(mdir_frame, text="Y:", width=8).grid(row=0, column=2)
-        ttk.Combobox(mdir_frame, textvariable=self.v_minor_tick_dir_y, values=dir_options, width=8, state='readonly').grid(row=0, column=3, padx=2)
-        ttk.Label(mdir_frame, text="Y2:", width=8).grid(row=1, column=0)
-        ttk.Combobox(mdir_frame, textvariable=self.v_minor_tick_dir_y2, values=dir_options, width=8, state='readonly').grid(row=1, column=1, padx=2)
-        ttk.Label(mdir_frame, text="Z:", width=8).grid(row=1, column=2)
-        ttk.Combobox(mdir_frame, textvariable=self.v_minor_tick_dir_z, values=dir_options, width=8, state='readonly').grid(row=1, column=3, padx=2)
-        ttk.Label(mdir_frame, text="X2:", width=8).grid(row=2, column=0)
-        ttk.Combobox(mdir_frame, textvariable=self.v_minor_tick_dir_x2, values=dir_options, width=8, state='readonly').grid(row=2, column=1, padx=2)
-
-        ttk.Label(tab_appear, text="Tick Length (points):", font=('Arial', 9, 'bold')).pack(anchor='w', pady=(10, 2))
-        len_frame = ttk.Frame(tab_appear)
-        len_frame.pack(fill='x', pady=2)
-        ttk.Label(len_frame, text="Major:", width=8).pack(side='left')
-        ttk.Entry(len_frame, textvariable=self.v_major_tick_length, width=8).pack(side='left', padx=2)
-        ttk.Label(len_frame, text="Minor:", width=8).pack(side='left', padx=(10, 0))
-        ttk.Entry(len_frame, textvariable=self.v_minor_tick_length, width=8).pack(side='left', padx=2)
-
-        ttk.Separator(tab_appear, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_appear, text="Tick Visibility per Side", font=('Arial', 10, 'bold')).pack(pady=5)
-        side_frame = ttk.Frame(tab_appear)
-        side_frame.pack(fill='x', pady=2)
-        ttk.Label(side_frame, text="X Axis:", width=8, font=('Arial', 9, 'bold')).grid(row=0, column=0, sticky='w')
-        ttk.Checkbutton(side_frame, text="Bottom", variable=self.v_x_tick_bottom).grid(row=0, column=1, padx=5)
-        ttk.Checkbutton(side_frame, text="Top", variable=self.v_x_tick_top).grid(row=0, column=2, padx=5)
-        ttk.Label(side_frame, text="Y Axis:", width=8, font=('Arial', 9, 'bold')).grid(row=1, column=0, sticky='w')
-        ttk.Checkbutton(side_frame, text="Left", variable=self.v_y_tick_left).grid(row=1, column=1, padx=5)
-        ttk.Checkbutton(side_frame, text="Right", variable=self.v_y_tick_right).grid(row=1, column=2, padx=5)
-
-        # ============================================
-        # TAB 4: Grid Settings
-        # ============================================
-        tab_grid = ttk.Frame(notebook, padding=10)
-        notebook.add(tab_grid, text="Grid Settings")
-
-        ttk.Label(tab_grid, text="Grid Visibility", font=('Arial', 10, 'bold')).pack(pady=5)
-        grid_frame = ttk.Frame(tab_grid)
-        grid_frame.pack(fill='x', pady=2)
-        ttk.Checkbutton(grid_frame, text="Major Grid", variable=self.show_major_grid).grid(row=0, column=0, sticky='w', padx=5)
-        ttk.Checkbutton(grid_frame, text="Minor Grid", variable=self.show_minor_grid).grid(row=0, column=1, sticky='w', padx=5)
-
-        ttk.Separator(tab_grid, orient='horizontal').pack(fill='x', pady=10)
-        ttk.Label(tab_grid, text="Grid Style", font=('Arial', 10, 'bold')).pack(pady=5)
-
-        def add_grid_entry(parent, txt, var):
-            f = ttk.Frame(parent)
-            f.pack(fill='x', pady=2)
-            ttk.Label(f, text=txt, width=15).pack(side='left')
-            ttk.Entry(f, textvariable=var, width=8).pack(side='left', padx=2)
-
-        add_grid_entry(tab_grid, "Grid Alpha:", self.v_grid_alpha)
-        add_grid_entry(tab_grid, "Grid Width:", self.v_grid_linewidth)
-
-        g_ls_frame = ttk.Frame(tab_grid)
-        g_ls_frame.pack(fill='x', pady=2)
-        ttk.Label(g_ls_frame, text="Grid Style:", width=15).pack(side='left')
-        ttk.Combobox(g_ls_frame, textvariable=self.v_grid_linestyle,
-                     values=['-', '--', ':', '-.'], width=8, state='readonly').pack(side='left', padx=2)
-
-        # ============================================
-        # Button frame at bottom (pinned — provided by helper)
-        # ============================================
         btn_width = 12
         ttk.Button(btn_container, text="Update Plot", command=self.update_plot, width=btn_width).pack(
             side='left', expand=True, fill='x', padx=2)
@@ -2036,12 +1786,40 @@ class InteractivePlotter:
                 break
 
         if skip_footer > 0:
-            return pl.read_csv(filepath, skip_rows=header_line,
-                               n_rows=max(total_lines - header_line - skip_footer, 0),
-                               truncate_ragged_lines=True, ignore_errors=True)
+            df = self._read_csv_rows(filepath, header_line,
+                                     max(total_lines - header_line - 1 - skip_footer, 0))
         else:
+            df = self._read_csv_rows(filepath, header_line, None)
+        return self._numeric_text_columns(df)
+
+    @staticmethod
+    def _read_csv_rows(filepath, header_line, n_rows):
+        if n_rows is not None:
+            # data rows = all lines - lines above the header - the header line
+            # itself - footer lines (without the "- 1" the first footer line
+            # was read as data and turned e.g. the time column into text)
             return pl.read_csv(filepath, skip_rows=header_line,
+                               n_rows=n_rows,
                                truncate_ragged_lines=True, ignore_errors=True)
+        return pl.read_csv(filepath, skip_rows=header_line,
+                           truncate_ragged_lines=True, ignore_errors=True)
+
+    @staticmethod
+    def _numeric_text_columns(df):
+        """Turn text columns back into numbers when every value is a number.
+        Polars guesses column types by reading ahead, footer lines included,
+        so one footer line can make a whole numeric column (e.g. time(s))
+        come back as text. Columns with real text are left alone."""
+        fixes = []
+        for name, dtype in zip(df.columns, df.dtypes):
+            if dtype != pl.String:
+                continue
+            col = df[name].str.strip_chars()
+            as_num = col.cast(pl.Float64, strict=False)
+            non_empty = col.is_not_null() & (col != "")
+            if non_empty.sum() > 0 and as_num.filter(non_empty).null_count() == 0:
+                fixes.append(as_num.alias(name))
+        return df.with_columns(fixes) if fixes else df
 
     def _load_excel(self, filepath):
         """Load an Excel file (.xlsx/.xls). Requires openpyxl."""
@@ -2335,6 +2113,10 @@ class InteractivePlotter:
             if key in self.datasets:
                 self.current_dataset_key = key;
                 columns = self.datasets[key].columns
+        # Remember the current Y choices: the list is rebuilt below (e.g. when
+        # another file is loaded) and the user's selection must survive it.
+        prev_y = [self.y_listbox.get(i) for i in self.y_listbox.curselection()]
+        prev_y1, prev_y2 = self.y1_combo.get(), self.y2_combo.get()
         self.x_combo['values'] = columns;
         self.z_combo['values'] = columns;
         self.y_listbox.delete(0, tk.END)
@@ -2345,12 +2127,15 @@ class InteractivePlotter:
         if hasattr(self, '_update_xxy_xyxy_combos'):
             self._update_xxy_xyxy_combos()
         if columns:
-            self.y1_combo.current(0)
-            if len(columns) > 1:
-                self.y2_combo.current(1)
-            else:
-                self.y2_combo.current(0)
+            # Dual Y: keep the chosen columns if they still exist, else defaults
+            if prev_y1 not in columns:
+                self.y1_combo.current(0)
+            if prev_y2 not in columns:
+                self.y2_combo.current(1 if len(columns) > 1 else 0)
             if self.x_combo.get() not in columns: self.x_combo.set(columns[0])
+            for i, c in enumerate(columns):
+                if c in prev_y:
+                    self.y_listbox.selection_set(i)
             if not self.y_listbox.curselection():
                 idx = 1 if len(columns) > 1 else 0
                 self.y_listbox.selection_set(idx)
@@ -3037,6 +2822,17 @@ class InteractivePlotter:
             if hi.size >= 1:
                 return float(np.median(hi))
         return med
+
+    @staticmethod
+    def _cmap_pixel_extent(zi, x0, x1, y0, y1):
+        """imshow extent for a grid whose first/last nodes sit AT the data
+        min/max. imshow's extent is the outer EDGE of the image, so it is
+        widened by half a cell on each side; otherwise every pixel is drawn
+        up to half a step away from its measured position."""
+        ny, nx = np.shape(zi)
+        hx = (x1 - x0) / (2.0 * (nx - 1)) if nx > 1 and x1 > x0 else 0.5
+        hy = (y1 - y0) / (2.0 * (ny - 1)) if ny > 1 and y1 > y0 else 0.5
+        return (x0 - hx, x1 + hx, y0 - hy, y1 + hy)
 
     def _cmap_compute_grid(self, X, Y, Z, Xn, Yn):
         """Interpolate ONE file's (X, Y, Z) into a display grid.
@@ -3907,6 +3703,7 @@ class InteractivePlotter:
                 axes_list = [self.ax]
 
             lines, labels = [], []
+            line_keys = []  # series key of each legend line (same order as `lines`)
             c_idx = 0
             
             # Track ALL line objects per series (for broken Y-axis, each series has 2 lines)
@@ -4023,6 +3820,7 @@ class InteractivePlotter:
                         if ax_t == target_axes[0]:
                             lines.append(ln);
                             labels.append(lbl)
+                            line_keys.append(sk)
                             if ptype == "Dual Y-Axis": ax_t.tick_params(axis='y', labelcolor=c)
                     # Store all lines for this series key (important for broken Y-axis)
                     self._series_line_groups[sk] = series_lines
@@ -4045,6 +3843,18 @@ class InteractivePlotter:
                     X = self._axis_transform(df[xcol].to_numpy(), xf_s)
                     Y = self._axis_transform(df[ycols[0]].to_numpy(), yf_s)
                     Z = self._axis_transform(df[zcol_name].to_numpy(), zf_s)
+                    X = np.asarray(X, dtype=float)
+                    Y = np.asarray(Y, dtype=float)
+                    Z = np.asarray(Z, dtype=float)
+                    # A point with an empty X or Y cell has no position on the
+                    # map: drop it (it made the map edges NaN and the whole map
+                    # failed with "Axis limits cannot be NaN or Inf"). Empty Z
+                    # cells are kept: they are just drawn as a gap.
+                    fin_xy = np.isfinite(X) & np.isfinite(Y)
+                    if not fin_xy.all():
+                        X, Y, Z = X[fin_xy], Y[fin_xy], Z[fin_xy]
+                    if X.size == 0:
+                        continue
                     raw_parts.append((X, Y, Z))
                     zf_fin = Z[np.isfinite(Z)]
                     if zf_fin.size:
@@ -4082,6 +3892,8 @@ class InteractivePlotter:
                         else:
                             zi, mesh = entry[1], entry[2]
                     map_grids.append((zi, mesh, (c_x0, c_x1, c_y0, c_y1)))
+                if not map_grids:
+                    raise ValueError("Color Map: the selected file(s) have no rows with both an X and a Y value.")
                 # --- Raw (uninterpolated) cache + KD-tree for line profiles ---
                 # Concatenated across ALL selected files; keyed so cosmetic
                 # updates reuse it.
@@ -4211,7 +4023,8 @@ class InteractivePlotter:
                         im = self.ax.pcolormesh(mesh_x, mesh_y, zi, shading='nearest',
                                                 cmap=self.v_cmap_name.get(), vmin=im_vmin, vmax=im_vmax, norm=norm)
                     else:
-                        im = self.ax.imshow(zi, extent=(c_x0, c_x1, c_y0, c_y1), origin='lower', aspect='auto',
+                        im = self.ax.imshow(zi, extent=self._cmap_pixel_extent(zi, c_x0, c_x1, c_y0, c_y1),
+                                            origin='lower', aspect='auto',
                                             cmap=self.v_cmap_name.get(), vmin=im_vmin, vmax=im_vmax, norm=norm,
                                             interpolation=_disp_map.get(self.cmap_display_interp.get(), "auto"))
                 # Each imshow call RESETS the axes autoscale limits to its own
@@ -4219,8 +4032,12 @@ class InteractivePlotter:
                 # explicitly so every map is visible. User X/Y ranges, if set,
                 # are applied later in the common formatting and override this.
                 if len(map_grids) > 1:
-                    self.ax.set_xlim(min(g[2][0] for g in map_grids), max(g[2][1] for g in map_grids))
-                    self.ax.set_ylim(min(g[2][2] for g in map_grids), max(g[2][3] for g in map_grids))
+                    _edges = [(self._cmap_pixel_extent(g[0], *g[2]) if g[1] is None else
+                               (float(np.min(g[1][0])), float(np.max(g[1][0])),
+                                float(np.min(g[1][1])), float(np.max(g[1][1]))))
+                              for g in map_grids]
+                    self.ax.set_xlim(min(e[0] for e in _edges), max(e[1] for e in _edges))
+                    self.ax.set_ylim(min(e[2] for e in _edges), max(e[3] for e in _edges))
                 # Track ylabel_text for custom positioning
                 ylabel_text = self.ax.set_ylabel(self.v_ylabel.get() or ycols[0], fontsize=y_l_sz, labelpad=y_lab_pad, fontname=font,
                                    color=self.ylabel_color, rotation=ylabel_rot)
@@ -4289,6 +4106,9 @@ class InteractivePlotter:
                 # Multi file: no single grid — line tools fall back to raw
                 # nearest-point sampling on the concatenated measured data.
                 self._cmap_zi_data = map_grids[0][0].copy() if len(sel_ds) == 1 else None
+                # node coordinates of that grid when it is unevenly spaced
+                # (None = evenly spaced between the data min and max)
+                self._cmap_zi_mesh = map_grids[0][1] if len(sel_ds) == 1 else None
                 all_ext = [g[2] for g in map_grids]
                 self._cmap_extent = (min(e[0] for e in all_ext), max(e[1] for e in all_ext),
                                      min(e[2] for e in all_ext), max(e[3] for e in all_ext))
@@ -4393,6 +4213,7 @@ class InteractivePlotter:
                                         color=c, linewidth=w, linestyle=ls, label=lbl)
                     lines.append(ln3)
                     labels.append(lbl)
+                    line_keys.append(sk)
                     # All sweeps of one file share the series key (legend/context
                     # menu toggles hide the whole file's set of traces)
                     self._series_line_groups.setdefault(sk, []).append(ln3)
@@ -4422,10 +4243,10 @@ class InteractivePlotter:
                 self.ax.tick_params(axis='y', labelcolor=self.ytick_color, color=self.ytick_color)
                 self.ax.tick_params(axis='z', labelcolor=self.z_tick_color, color=self.z_tick_color)
                 # Ranges
-                if val(self.v_x_min): self.ax.set_xlim(left=val(self.v_x_min))
-                if val(self.v_x_max): self.ax.set_xlim(right=val(self.v_x_max))
-                if val(self.v_y_min): self.ax.set_ylim(bottom=val(self.v_y_min))
-                if val(self.v_y_max): self.ax.set_ylim(top=val(self.v_y_max))
+                if val(self.v_x_min) is not None: self.ax.set_xlim(left=val(self.v_x_min))
+                if val(self.v_x_max) is not None: self.ax.set_xlim(right=val(self.v_x_max))
+                if val(self.v_y_min) is not None: self.ax.set_ylim(bottom=val(self.v_y_min))
+                if val(self.v_y_max) is not None: self.ax.set_ylim(top=val(self.v_y_max))
                 if z_min_val is not None: self.ax.set_zlim(bottom=z_min_val)
                 if z_max_val is not None: self.ax.set_zlim(top=z_max_val)
                 # Apply the view angle from the Elev/Azim controls (drag-to-rotate
@@ -4446,6 +4267,15 @@ class InteractivePlotter:
                     ax_obj.ticklabel_format(axis=char, style='plain', useOffset=False)
                 elif mode == "Engineering":
                     (ax_obj.xaxis if char == 'x' else ax_obj.yaxis).set_major_formatter(ticker.EngFormatter())
+
+            # X2 / Y2 notation: None = leave matplotlib's automatic format
+            def _x2_mode(default):
+                m = self.v_x2_not.get()
+                return default if m == "Default" else m
+
+            def _y2_mode(default):
+                m = self.v_y2_not.get()
+                return default if m == "Default" else m
 
             def apply_log_locator(axis_obj, base_val, subs_divs):
                 """Log-scale tick control.
@@ -4529,7 +4359,7 @@ class InteractivePlotter:
                 if is_top:
                     # Top axis: only top ticks, apply same formatting as bottom but on top side
                     if not self.x_log.get():
-                        apply_format(ax_curr, 'x', self.v_x_not.get())
+                        apply_format(ax_curr, 'x', _x2_mode(self.v_x_not.get()))
                         x2_maj_val = val(self.v_x2_maj)
                         if x2_maj_val: ax_curr.xaxis.set_major_locator(ticker.MultipleLocator(x2_maj_val))
                         x2_min_div = int(val(self.v_x2_min_div, 0))
@@ -4537,17 +4367,22 @@ class InteractivePlotter:
                     else:
                         # Top-axis X log scale: LogLocator (X2 Maj Step = base, X2 Min Divs = 1 -> decades only)
                         apply_log_locator(ax_curr.xaxis, val(self.v_x2_maj), int(val(self.v_x2_min_div, 0)))
-                        apply_log_format(ax_curr, 'x', self.v_x_not.get())
-                    x_tick_len = 0 if x_dir == "none" else maj_len
-                    ax_curr.tick_params(axis='x', direction=x_dir if x_dir != "none" else "out",
-                        length=x_tick_len, labelsize=xt_sz, pad=x_pad_val, labelcolor=self.x2tick_color,
+                        apply_log_format(ax_curr, 'x', _x2_mode(self.v_x_not.get()))
+                    # X2 settings (direction / minor direction / pad / size)
+                    x2_dir = self.v_tick_dir_x2.get() or x_dir
+                    min_x2_dir = self.v_minor_tick_dir_x2.get() or min_x_dir
+                    x2_pad_val = val(self.v_x2_tick_pad, x_pad_val)
+                    x2t_sz = val(self.v_sec_x_tick_size, xt_sz)
+                    x_tick_len = 0 if x2_dir == "none" else maj_len
+                    ax_curr.tick_params(axis='x', direction=x2_dir if x2_dir != "none" else "out",
+                        length=x_tick_len, labelsize=x2t_sz, pad=x2_pad_val, labelcolor=self.x2tick_color,
                         color=self.x2tick_color,
                         bottom=False, top=True, labeltop=True, labelbottom=False)
                     # Minor ticks on top
                     x2_min_div = int(val(self.v_x2_min_div, 0))
                     if x2_min_div > 1:
-                        min_x_len = 0 if min_x_dir == "none" else min_len
-                        ax_curr.tick_params(axis='x', which='minor', direction=min_x_dir if min_x_dir != "none" else "out",
+                        min_x_len = 0 if min_x2_dir == "none" else min_len
+                        ax_curr.tick_params(axis='x', which='minor', direction=min_x2_dir if min_x2_dir != "none" else "out",
                             length=min_x_len, bottom=False, top=True)
                 elif not self.x_log.get():
                     apply_format(ax_curr, 'x', self.v_x_not.get())
@@ -4587,14 +4422,16 @@ class InteractivePlotter:
                     y2_min_div = int(val(self.v_y2_min_div, 0))
                     y2_pad_val = val(self.v_y2_pad, 3.5)
                     if not self.y_log.get():
-                        if ptype != "Dual Y-Axis":
-                            apply_format(ax_curr, 'y', self.v_y_not.get())
+                        # Dual Y right axis: automatic unless a Y2 notation is chosen
+                        _y2m = _y2_mode(None if ptype == "Dual Y-Axis" else self.v_y_not.get())
+                        if _y2m:
+                            apply_format(ax_curr, 'y', _y2m)
                         if y2_maj_val: ax_curr.yaxis.set_major_locator(ticker.MultipleLocator(y2_maj_val))
                         if y2_min_div > 1: ax_curr.yaxis.set_minor_locator(ticker.AutoMinorLocator(y2_min_div))
                     else:
                         # Right Y log scale: LogLocator (Y2 Maj Step = base, Y2 Min Divs = 1 -> decades only)
                         apply_log_locator(ax_curr.yaxis, y2_maj_val, y2_min_div)
-                        apply_log_format(ax_curr, 'y', self.v_y_not.get())
+                        apply_log_format(ax_curr, 'y', _y2_mode(self.v_y_not.get()))
                     y_tick_len = 0 if y_dir_y2 == "none" else maj_len
                     ax_curr.tick_params(axis='y', direction=y_dir_y2 if y_dir_y2 != "none" else "out",
                         length=y_tick_len, labelsize=y2t_sz, pad=y2_pad_val, labelcolor=self.y2tick_color,
@@ -4708,8 +4545,14 @@ class InteractivePlotter:
                     x_breaks_display = [(s, s) for s, e in x_breaks_orig]
                     self._draw_break_indicators(axes_list[0], x_breaks_display, axis='x')
 
-            if val(self.v_x_min) and not has_x_breaks: target_ax.set_xlim(left=val(self.v_x_min))
-            if val(self.v_x_max) and not has_x_breaks: target_ax.set_xlim(right=val(self.v_x_max))
+            def _y_break_lim(v):
+                # a typed Y limit in break-compressed coordinates (as the data)
+                if has_y_breaks:
+                    return float(self._transform_data(np.array([v]), y_breaks_orig)[0])
+                return v
+
+            if val(self.v_x_min) is not None and not has_x_breaks: target_ax.set_xlim(left=val(self.v_x_min))
+            if val(self.v_x_max) is not None and not has_x_breaks: target_ax.set_xlim(right=val(self.v_x_max))
 
             if ptype == "Dual Y-Axis":
                 y1_label = self.v_ylabel.get() or (ycols[0] if ycols else "Y1")
@@ -4724,10 +4567,12 @@ class InteractivePlotter:
                 if use_custom_pos:
                     y2label_text.set_position(custom_y2label_pos)
                     y2label_text.set_transform(self.fig.transFigure)
-                if val(self.v_y_min): self.ax.set_ylim(bottom=val(self.v_y_min))
-                if val(self.v_y_max): self.ax.set_ylim(top=val(self.v_y_max))
-                if val(self.v_y2_min): axes_list[1].set_ylim(bottom=val(self.v_y2_min))
-                if val(self.v_y2_max): axes_list[1].set_ylim(top=val(self.v_y2_max))
+                # With Y breaks the Y1 range was already applied (break-corrected)
+                # above; the Y2 data is break-transformed too, so its range is.
+                if val(self.v_y_min) is not None and not has_y_breaks: self.ax.set_ylim(bottom=val(self.v_y_min))
+                if val(self.v_y_max) is not None and not has_y_breaks: self.ax.set_ylim(top=val(self.v_y_max))
+                if val(self.v_y2_min) is not None: axes_list[1].set_ylim(bottom=_y_break_lim(val(self.v_y2_min)))
+                if val(self.v_y2_max) is not None: axes_list[1].set_ylim(top=_y_break_lim(val(self.v_y2_max)))
             elif ptype == "XXY (Dual X)":
                 ylabel_text = self.ax.set_ylabel(self.v_ylabel.get() or "Values", fontsize=y_l_sz, labelpad=y_lab_pad, fontname=font,
                                    color=self.ylabel_color, rotation=ylabel_rot)
@@ -4746,13 +4591,13 @@ class InteractivePlotter:
                     except (ValueError, TypeError):
                         pass
                 # Set X1 range
-                if val(self.v_x_min) and not has_x_breaks: self.ax.set_xlim(left=val(self.v_x_min))
-                if val(self.v_x_max) and not has_x_breaks: self.ax.set_xlim(right=val(self.v_x_max))
+                if val(self.v_x_min) is not None and not has_x_breaks: self.ax.set_xlim(left=val(self.v_x_min))
+                if val(self.v_x_max) is not None and not has_x_breaks: self.ax.set_xlim(right=val(self.v_x_max))
                 # Set X2 range
-                if val(self.v_x2_min): axes_list[1].set_xlim(left=val(self.v_x2_min))
-                if val(self.v_x2_max): axes_list[1].set_xlim(right=val(self.v_x2_max))
-                if val(self.v_y_min) and not has_y_breaks: self.ax.set_ylim(bottom=val(self.v_y_min))
-                if val(self.v_y_max) and not has_y_breaks: self.ax.set_ylim(top=val(self.v_y_max))
+                if val(self.v_x2_min) is not None: axes_list[1].set_xlim(left=val(self.v_x2_min))
+                if val(self.v_x2_max) is not None: axes_list[1].set_xlim(right=val(self.v_x2_max))
+                if val(self.v_y_min) is not None and not has_y_breaks: self.ax.set_ylim(bottom=val(self.v_y_min))
+                if val(self.v_y_max) is not None and not has_y_breaks: self.ax.set_ylim(top=val(self.v_y_max))
             elif ptype == "XYXY (Dual X+Y)":
                 y1_label = self.v_ylabel.get() or "Y1"
                 ylabel_text = self.ax.set_ylabel(y1_label, fontsize=y_l_sz, labelpad=y_lab_pad, fontname=font,
@@ -4781,15 +4626,17 @@ class InteractivePlotter:
                     except (ValueError, TypeError):
                         pass
                 # Set X1 range
-                if val(self.v_x_min) and not has_x_breaks: self.ax.set_xlim(left=val(self.v_x_min))
-                if val(self.v_x_max) and not has_x_breaks: self.ax.set_xlim(right=val(self.v_x_max))
+                if val(self.v_x_min) is not None and not has_x_breaks: self.ax.set_xlim(left=val(self.v_x_min))
+                if val(self.v_x_max) is not None and not has_x_breaks: self.ax.set_xlim(right=val(self.v_x_max))
                 # Set X2 range
-                if val(self.v_x2_min): axes_list[1].set_xlim(left=val(self.v_x2_min))
-                if val(self.v_x2_max): axes_list[1].set_xlim(right=val(self.v_x2_max))
-                if val(self.v_y_min): self.ax.set_ylim(bottom=val(self.v_y_min))
-                if val(self.v_y_max): self.ax.set_ylim(top=val(self.v_y_max))
-                if val(self.v_y2_min): axes_list[1].set_ylim(bottom=val(self.v_y2_min))
-                if val(self.v_y2_max): axes_list[1].set_ylim(top=val(self.v_y2_max))
+                if val(self.v_x2_min) is not None: axes_list[1].set_xlim(left=val(self.v_x2_min))
+                if val(self.v_x2_max) is not None: axes_list[1].set_xlim(right=val(self.v_x2_max))
+                # With Y breaks the Y1 range was already applied (break-corrected)
+                # above; the Y2 data is break-transformed too, so its range is.
+                if val(self.v_y_min) is not None and not has_y_breaks: self.ax.set_ylim(bottom=val(self.v_y_min))
+                if val(self.v_y_max) is not None and not has_y_breaks: self.ax.set_ylim(top=val(self.v_y_max))
+                if val(self.v_y2_min) is not None: axes_list[1].set_ylim(bottom=_y_break_lim(val(self.v_y2_min)))
+                if val(self.v_y2_max) is not None: axes_list[1].set_ylim(top=_y_break_lim(val(self.v_y2_max)))
             elif ptype == "3D Line":
                 # Labels + ranges were already applied inside the 3D branch above
                 pass
@@ -4799,11 +4646,11 @@ class InteractivePlotter:
                 if use_custom_pos:
                     ylabel_text.set_position(custom_ylabel_pos)
                     ylabel_text.set_transform(self.fig.transFigure)
-                if val(self.v_y_min) and not has_y_breaks: self.ax.set_ylim(bottom=val(self.v_y_min))
-                if val(self.v_y_max) and not has_y_breaks: self.ax.set_ylim(top=val(self.v_y_max))
+                if val(self.v_y_min) is not None and not has_y_breaks: self.ax.set_ylim(bottom=val(self.v_y_min))
+                if val(self.v_y_max) is not None and not has_y_breaks: self.ax.set_ylim(top=val(self.v_y_max))
             elif ptype == "Color Map":
-                if val(self.v_y_min): self.ax.set_ylim(bottom=val(self.v_y_min))
-                if val(self.v_y_max): self.ax.set_ylim(top=val(self.v_y_max))
+                if val(self.v_y_min) is not None: self.ax.set_ylim(bottom=val(self.v_y_min))
+                if val(self.v_y_max) is not None: self.ax.set_ylim(top=val(self.v_y_max))
 
             # --- ALWAYS track series keys for context menu toggle (even without legend) ---
             series_keys_all = [(fk, yc) for (fk, yc, _) in series_to_plot]
@@ -4820,34 +4667,18 @@ class InteractivePlotter:
             
             if self.show_legend.get() and ptype != "Color Map":
                 # Apply legend order if set
-                if self.legend_order:
-                    # Build a mapping from series keys to their lines and labels
-                    series_keys = [(fk, yc) for (fk, yc, _) in series_to_plot]
-                    key_to_line_label = {}
-                    for i, key in enumerate(series_keys):
-                        if i < len(lines) and i < len(labels):
-                            key_to_line_label[key] = (lines[i], labels[i])
-                    
-                    # Reorder lines and labels according to legend_order
-                    ordered_lines = []
-                    ordered_labels = []
-                    used_keys = set()
-                    
-                    # First add items in legend_order
-                    for key in self.legend_order:
-                        if key in key_to_line_label and key not in used_keys:
-                            ordered_lines.append(key_to_line_label[key][0])
-                            ordered_labels.append(key_to_line_label[key][1])
-                            used_keys.add(key)
-                    
-                    # Then add any remaining items not in legend_order
-                    for i, key in enumerate(series_keys):
-                        if key not in used_keys and i < len(lines) and i < len(labels):
-                            ordered_lines.append(lines[i])
-                            ordered_labels.append(labels[i])
-                    
-                    if ordered_lines:
-                        lines, labels = ordered_lines, ordered_labels
+                if self.legend_order and len(line_keys) == len(lines):
+                    # Items in legend_order first (in that order), then the
+                    # rest in plotting order. Keys come from line_keys, which
+                    # was recorded as each line was drawn, so a skipped series
+                    # (e.g. a file without the X column) can't shift the
+                    # entries onto the wrong series.
+                    _pos = {k: i for i, k in enumerate(self.legend_order)}
+                    _idx = sorted(range(len(lines)),
+                                  key=lambda i: (_pos.get(line_keys[i], len(_pos)), i))
+                    lines = [lines[i] for i in _idx]
+                    labels = [labels[i] for i in _idx]
+                    line_keys = [line_keys[i] for i in _idx]
                 
                 # Filter lines/labels based on show_in_legend setting AND hidden_legend_items
                 series_keys_for_legend = [(fk, yc) for (fk, yc, _) in series_to_plot]
@@ -4861,8 +4692,8 @@ class InteractivePlotter:
                 filtered_labels = []
                 filtered_keys = []  # Track which keys are still visible
                 for i, (ln, lbl) in enumerate(zip(lines, labels)):
-                    if i < len(series_keys_for_legend):
-                        key = series_keys_for_legend[i]
+                    if i < len(line_keys):
+                        key = line_keys[i]
                         st = self.styles.get(key, {})
                         # Default to TRUE if show_in_legend is not set
                         # Also check if item is in hidden_legend_items
@@ -4985,7 +4816,8 @@ class InteractivePlotter:
                     a.grid(False, which='minor')
 
             # --- SECONDARY TOP X-AXIS --- (not supported on 3D axes)
-            if self.enable_secondary_x.get() and not is_3d:
+            if (self.enable_secondary_x.get() and not is_3d
+                    and ptype not in ("XXY (Dual X)", "XYXY (Dual X+Y)")):
                 try:
                     fwd_formula = self.v_sec_x_forward.get().strip()
                     
@@ -5012,34 +4844,51 @@ class InteractivePlotter:
                             # secondary_xaxis — its coordinate bbox is the flat top
                             # spine (height ~0), so Y moves do nothing. Use a
                             # figure-level text instead, like the title/X/Y labels.
-                            sec_label = self.v_sec_x_label.get().strip()
+                            sec_label = self.v_x2label.get().strip()
                             if sec_label:
                                 sec_x_lbl_rot = val(self.x2label_rotation, 0) if use_custom_rot else 0
                                 sec_x_lbl = sec_x_ax.set_xlabel(sec_label, fontsize=x2_l_sz, fontname=font,
-                                                                color=self.sec_x_label_color, rotation=sec_x_lbl_rot)
+                                                                color=self.x2label_color, rotation=sec_x_lbl_rot)
                                 if use_custom_pos:
                                     sec_x_lbl.set_visible(False)
                                     self.fig.text(custom_x2label_pos[0], custom_x2label_pos[1], sec_label,
                                                   fontsize=x2_l_sz, fontname=font,
-                                                  color=self.sec_x_label_color,
+                                                  color=self.x2label_color,
                                                   ha='center', va='top', rotation=sec_x_lbl_rot)
                             
                             # Apply tick settings
-                            sec_xt_sz = val(self.v_sec_x_tick_size, 10)
-                            sec_x_ax.tick_params(axis='x', labelsize=sec_xt_sz, labelcolor=self.x2tick_color, color=self.x2tick_color)
+                            sec_xt_sz = val(self.v_sec_x_tick_size, xt_sz)
+                            sec_x_ax.tick_params(axis='x', labelsize=sec_xt_sz, labelcolor=self.x2tick_color, color=self.x2tick_color,
+                                                 pad=val(self.v_x2_tick_pad, 3.5))
                             
                             # Apply major tick step if specified
-                            sec_x_maj_val = val(self.v_sec_x_maj)
+                            sec_x_maj_val = val(self.v_x2_maj)
                             if sec_x_maj_val:
                                 sec_x_ax.xaxis.set_major_locator(ticker.MultipleLocator(sec_x_maj_val))
                             
                             # Apply minor tick divisions if specified
-                            sec_x_min_div = int(val(self.v_sec_x_min_div, 0))
+                            sec_x_min_div = int(val(self.v_x2_min_div, 0))
                             if sec_x_min_div > 1:
                                 sec_x_ax.xaxis.set_minor_locator(ticker.AutoMinorLocator(sec_x_min_div))
+
+                            # X2 notation (Default = automatic, as before)
+                            _sxm = _x2_mode(None)
+                            if _sxm:
+                                try:
+                                    if sec_x_ax.get_xscale() == 'log':
+                                        apply_log_format(sec_x_ax, 'x', _sxm)
+                                    else:
+                                        apply_format(sec_x_ax, 'x', _sxm)
+                                except Exception:
+                                    pass
                             
-                            # Apply tick direction to match top ticks
-                            x_dir = self.v_tick_dir_x.get()
+                            # X2 decimals
+                            _x2d = val(self.v_x2_dec, None, type_fn=int)
+                            if _x2d is not None and sec_x_ax.get_xscale() != 'log':
+                                sec_x_ax.xaxis.set_major_formatter(ticker.FormatStrFormatter(f'%.{_x2d}f'))
+
+                            # Apply the X2 tick direction
+                            x_dir = self.v_tick_dir_x2.get() or self.v_tick_dir_x.get()
                             maj_len = val(self.v_major_tick_length, 4.0)
                             min_len = val(self.v_minor_tick_length, 2.0)
                             x_tick_len = 0 if x_dir == "none" else maj_len
@@ -5047,7 +4896,7 @@ class InteractivePlotter:
                                                 length=x_tick_len)
                             # Apply minor tick direction for secondary X
                             if sec_x_min_div > 1:
-                                min_x_dir = self.v_minor_tick_dir_x.get()
+                                min_x_dir = self.v_minor_tick_dir_x2.get() or self.v_minor_tick_dir_x.get()
                                 min_x_len = 0 if min_x_dir == "none" else min_len
                                 sec_x_ax.tick_params(axis='x', which='minor', 
                                     direction=min_x_dir if min_x_dir != "none" else "out",
@@ -5056,7 +4905,8 @@ class InteractivePlotter:
                     print(f"Secondary X-Axis error: {sec_e}")
 
             # --- SECONDARY RIGHT Y-AXIS --- (not supported on 3D axes)
-            if self.enable_secondary_y.get() and not is_3d:
+            if (self.enable_secondary_y.get() and not is_3d
+                    and ptype not in ("Dual Y-Axis", "XYXY (Dual X+Y)")):
                 try:
                     fwd_y_formula = self.v_sec_y_forward.get().strip()
 
@@ -5083,31 +4933,48 @@ class InteractivePlotter:
                             # type). Same as secondary X: use figure-level text for
                             # custom positions (secondary_yaxis label coords are
                             # relative to its flat right-spine bbox).
-                            sec_y_label = self.v_sec_y_label.get().strip()
+                            sec_y_label = self.v_y2label.get().strip()
                             if sec_y_label:
                                 sec_y_lbl_rot = val(self.y2label_rotation, 90) if use_custom_rot else 90
                                 sec_y_lbl = sec_y_ax.set_ylabel(sec_y_label, fontsize=y2_l_sz, fontname=font,
-                                                                color=self.sec_y_label_color, rotation=sec_y_lbl_rot)
+                                                                color=self.y2label_color, rotation=sec_y_lbl_rot)
                                 if use_custom_pos:
                                     sec_y_lbl.set_visible(False)
                                     self.fig.text(custom_y2label_pos[0], custom_y2label_pos[1], sec_y_label,
                                                   fontsize=y2_l_sz, fontname=font,
-                                                  color=self.sec_y_label_color,
+                                                  color=self.y2label_color,
                                                   ha='right', va='center', rotation=sec_y_lbl_rot)
 
                             # Apply tick settings
-                            sec_yt_sz = val(self.v_sec_y_tick_size, 10)
-                            sec_y_ax.tick_params(axis='y', labelsize=sec_yt_sz, labelcolor=self.y2tick_color, color=self.y2tick_color)
+                            sec_yt_sz = y2t_sz
+                            sec_y_ax.tick_params(axis='y', labelsize=sec_yt_sz, labelcolor=self.y2tick_color, color=self.y2tick_color,
+                                                 pad=val(self.v_y2_pad, 3.5))
 
                             # Apply major tick step if specified
-                            sec_y_maj_val = val(self.v_sec_y_maj)
+                            sec_y_maj_val = val(self.v_y2_maj)
                             if sec_y_maj_val:
                                 sec_y_ax.yaxis.set_major_locator(ticker.MultipleLocator(sec_y_maj_val))
 
                             # Apply minor tick divisions if specified
-                            sec_y_min_div = int(val(self.v_sec_y_min_div, 0))
+                            sec_y_min_div = int(val(self.v_y2_min_div, 0))
                             if sec_y_min_div > 1:
                                 sec_y_ax.yaxis.set_minor_locator(ticker.AutoMinorLocator(sec_y_min_div))
+
+                            # Y2 notation (Default = automatic, as before)
+                            _sym = _y2_mode(None)
+                            if _sym:
+                                try:
+                                    if sec_y_ax.get_yscale() == 'log':
+                                        apply_log_format(sec_y_ax, 'y', _sym)
+                                    else:
+                                        apply_format(sec_y_ax, 'y', _sym)
+                                except Exception:
+                                    pass
+
+                            # Y2 decimals
+                            _y2d = val(self.v_y2_dec, None, type_fn=int)
+                            if _y2d is not None and sec_y_ax.get_yscale() != 'log':
+                                sec_y_ax.yaxis.set_major_formatter(ticker.FormatStrFormatter(f'%.{_y2d}f'))
 
                             # Apply tick direction to match right ticks
                             y_dir_y2 = self.v_tick_dir_y2.get()
@@ -5417,7 +5284,7 @@ class InteractivePlotter:
     
     def reset_ranges(self):
         for v in [self.v_x_min, self.v_x_max, self.v_y_min, self.v_y_max, self.v_y2_min, self.v_y2_max, self.v_z_min,
-                  self.v_z_max, self.v_break_start, self.v_break_end]:
+                  self.v_z_max, self.v_x2_min, self.v_x2_max, self.v_break_start, self.v_break_end]:
             v.set("")
         for s_var, e_var in self.v_y_breaks + self.v_x_breaks:
             s_var.set("")
@@ -5452,6 +5319,32 @@ class InteractivePlotter:
         if folder:
             self.cache_folder = folder
             messagebox.showinfo("Cache Folder Set", f"Cache files will be saved to:\n{folder}")
+
+    # Settings added to sessions later (stored under "extra_settings").
+    # Older session files simply don't have them and keep the defaults.
+    _SESSION_EXTRA_VARS = [
+        # backgrounds / legend transparency
+        "plot_bg_alpha", "fig_bg_alpha", "legend_fill_alpha",
+        # decimal places per axis
+        "v_x_dec", "v_y_dec", "v_y2_dec", "v_x2_dec", "v_z_dec",
+        # top / right axis notation
+        "v_x2_not", "v_y2_not",
+        # top X axis (XXY / XYXY)
+        "v_x2_min", "v_x2_max", "v_x2_maj", "v_x2_min_div", "v_x2_tick_pad",
+        "v_tick_dir_x2", "v_minor_tick_dir_x2",
+        # color map
+        "z_log", "_cmap_interp_method", "_cmap_grid_res", "cmap_display_interp",
+        # line-profile tool
+        "_cmap_line_mode", "_cmap_profile_xmode", "_cmap_profile_source",
+        "_cmap_coord_x", "_cmap_coord_y", "_cmap_h_y", "_cmap_h_xmin", "_cmap_h_xmax",
+        "_cmap_v_x", "_cmap_v_ymin", "_cmap_v_ymax", "_cmap_hv_width",
+    ]
+    _SESSION_EXTRA_COLORS = ["plot_bg_color", "fig_bg_color",
+                             "legend_fill_color", "legend_frame_color"]
+    _SESSION_DUAL_X_COMBOS = ["xxy_y_combo", "xxy_x1_col", "xxy_x2_col",
+                              "xyxy_x1_col", "xyxy_y1_col", "xyxy_x2_col", "xyxy_y2_col"]
+    _SESSION_DUAL_X_FILES = ["xxy_x1_files", "xxy_x2_files",
+                             "xyxy_x1y1_files", "xyxy_x2y2_files"]
 
     def save_session(self):
         """Save current session (datasets + all settings) to a JSON cache file."""
@@ -5778,6 +5671,19 @@ class InteractivePlotter:
                                              "y_max": self.v_y_max.get()}
             session_data["y_column_prefs"] = self.y_prefs
 
+            # === EXTRA SETTINGS (colors, decimals, top X axis, color map,
+            # line-profile tool, XXY / XYXY file & column choices) ===
+            session_data["extra_settings"] = {
+                "vars": {n: getattr(self, n).get() for n in self._SESSION_EXTRA_VARS
+                         if hasattr(self, n)},
+                "colors": {n: getattr(self, n) for n in self._SESSION_EXTRA_COLORS
+                           if hasattr(self, n)},
+                "dual_x_columns": {n: getattr(self, n).get() for n in self._SESSION_DUAL_X_COMBOS
+                                   if hasattr(self, n)},
+                "dual_x_files": {n: self._get_selected_files(getattr(self, n))
+                                 for n in self._SESSION_DUAL_X_FILES if hasattr(self, n)},
+            }
+
             # === UI STATE ===
             # Save selected datasets
             selected_indices = list(self.dataset_listbox.curselection())
@@ -5787,7 +5693,8 @@ class InteractivePlotter:
             
             # Save to file
             with open(filepath, 'w', encoding='utf-8') as f:
-                json.dump(session_data, f, indent=2)
+                # compact: no indentation, so big datasets don't double the file size
+                json.dump(session_data, f, separators=(',', ':'))
 
             # the on-screen state now IS this session file
             self.session_name = os.path.basename(filepath)
@@ -6930,8 +6837,16 @@ class InteractivePlotter:
         xmin, xmax, ymin, ymax = self._cmap_extent
         ny, nx = zi.shape
 
-        px = (X - xmin) / (xmax - xmin) * (nx - 1)
-        py = (Y - ymin) / (ymax - ymin) * (ny - 1)
+        mesh = getattr(self, '_cmap_zi_mesh', None)
+        if mesh is not None and len(mesh[0]) == nx and len(mesh[1]) == ny:
+            # Unevenly spaced grid: map positions through the real node
+            # coordinates (a linear min..max mapping puts samples on the
+            # wrong nodes wherever the step width changes).
+            px = np.interp(X, mesh[0], np.arange(nx), left=-1.0, right=float(nx))
+            py = np.interp(Y, mesh[1], np.arange(ny), left=-1.0, right=float(ny))
+        else:
+            px = (X - xmin) / (xmax - xmin) * (nx - 1)
+            py = (Y - ymin) / (ymax - ymin) * (ny - 1)
 
         if source == "Grid - nearest node":
             pxn = np.rint(px).astype(int)
@@ -6943,14 +6858,16 @@ class InteractivePlotter:
             return {'x': X, 'y': Y, 'z': z, 'distance': D}
 
         # Grid - bilinear (vectorized)
-        px0 = np.floor(px).astype(int)
-        py0 = np.floor(py).astype(int)
-        px1 = px0 + 1
-        py1 = py0 + 1
+        # A sample exactly on the last node uses the last cell with weight 1
+        # (it used to fall outside the grid and come back empty).
+        px0 = np.clip(np.floor(px), 0, max(nx - 2, 0)).astype(int)
+        py0 = np.clip(np.floor(py), 0, max(ny - 2, 0)).astype(int)
+        px1 = np.minimum(px0 + 1, nx - 1)
+        py1 = np.minimum(py0 + 1, ny - 1)
         fx = px - px0
         fy = py - py0
-        # Same validity rule as the original scalar loop
-        valid = (px0 >= 0) & (px1 < nx) & (py0 >= 0) & (py1 < ny)
+        eps = 1e-9
+        valid = (px >= -eps) & (px <= nx - 1 + eps) & (py >= -eps) & (py <= ny - 1 + eps)
         z = np.full(X.shape, np.nan)
         if np.any(valid):
             i0, i1 = py0[valid], py1[valid]
@@ -8262,6 +8179,16 @@ class InteractivePlotter:
                 self.v_sec_x_maj.set(sec_x_settings.get("major_step", ""))
                 self.v_sec_x_min_div.set(sec_x_settings.get("minor_divisions", ""))
                 self.sec_x_label_color = sec_x_settings.get("label_color", "black")
+                # The formula axis now uses the shared X2 settings (one set per
+                # axis). Copy values from sessions saved before that, unless the
+                # X2 field already has its own value.
+                for _old, _new in ((self.v_sec_x_label, self.v_x2label),
+                                   (self.v_sec_x_maj, self.v_x2_maj),
+                                   (self.v_sec_x_min_div, self.v_x2_min_div)):
+                    if _old.get().strip() and not _new.get().strip():
+                        _new.set(_old.get())
+                if self.sec_x_label_color not in ("black", "", None) and self.x2label_color in ("black", "", None):
+                    self.x2label_color = self.sec_x_label_color
 
             # === RESTORE SECONDARY Y-AXIS ===
             sec_y_settings = session_data.get("secondary_y_axis", {})
@@ -8274,6 +8201,17 @@ class InteractivePlotter:
                 self.v_sec_y_maj.set(sec_y_settings.get("major_step", ""))
                 self.v_sec_y_min_div.set(sec_y_settings.get("minor_divisions", ""))
                 self.sec_y_label_color = sec_y_settings.get("label_color", "black")
+                # Same migration for the right axis (see the X2 note above)
+                for _old, _new in ((self.v_sec_y_label, self.v_y2label),
+                                   (self.v_sec_y_maj, self.v_y2_maj),
+                                   (self.v_sec_y_min_div, self.v_y2_min_div)):
+                    if _old.get().strip() and not _new.get().strip():
+                        _new.set(_old.get())
+                if self.sec_y_label_color not in ("black", "", None) and self.y2label_color in ("black", "", None):
+                    self.y2label_color = self.sec_y_label_color
+                _old_sz = self.v_sec_y_tick_size.get().strip()
+                if _old_sz and _old_sz != "10" and not self.v_y2tick_size.get().strip():
+                    self.v_y2tick_size.set(_old_sz)
 
             # === RESTORE COLORBAR PLACEMENT ===
             cbar_settings = session_data.get("colorbar", {})
@@ -8364,6 +8302,31 @@ class InteractivePlotter:
                 for idx in selected_indices:
                     if idx < self.dataset_listbox.size():
                         self.dataset_listbox.selection_set(idx)
+
+            # === RESTORE EXTRA SETTINGS (missing in older session files) ===
+            extra = session_data.get("extra_settings", {})
+            for n, v in extra.get("vars", {}).items():
+                var = getattr(self, n, None)
+                if n in self._SESSION_EXTRA_VARS and isinstance(var, tk.Variable):
+                    try:
+                        var.set(v)
+                    except Exception:
+                        pass
+            for n, v in extra.get("colors", {}).items():
+                if n in self._SESSION_EXTRA_COLORS and v:
+                    setattr(self, n, v)
+            for n, v in extra.get("dual_x_columns", {}).items():
+                combo = getattr(self, n, None)
+                if n in self._SESSION_DUAL_X_COMBOS and combo is not None and v in combo['values']:
+                    combo.set(v)
+            keys = list(self.datasets.keys())
+            for n, files in extra.get("dual_x_files", {}).items():
+                lb = getattr(self, n, None)
+                if n in self._SESSION_DUAL_X_FILES and lb is not None:
+                    lb.selection_clear(0, tk.END)
+                    for f in files:
+                        if f in keys:
+                            lb.selection_set(keys.index(f))
             
             # Show info
             timestamp = session_data.get("timestamp", "Unknown")
