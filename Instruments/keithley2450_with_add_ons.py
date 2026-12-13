@@ -741,7 +741,7 @@ class Keithley2450(KeithleyBuffer, SCPIMixin, Instrument):
         self.write(f":SOUR:CURR {target_curr:.6e}")
 
     def configure_voltage_source(self, nplc=1, current=1e-6, auto_range=False, compliance_current=1.05e-8):
- 
+
         self.apply_voltage()
         self.measure_current(nplc, current, auto_range)
         self.compliance_current = compliance_current
@@ -787,8 +787,11 @@ class Keithley2450(KeithleyBuffer, SCPIMixin, Instrument):
     def is_output_on(self) -> bool:
         return self.source_enabled
 
-    def create_hysteresis_voltage_sweep_config_list(self, Sp1 = 1000, Sp2 = -1000, step = 10, curr_range = 1e-6):
+    def create_hysteresis_voltage_sweep_config_list(self, Sp1 = 1000, Sp2 = -1000, step = 10, curr_range = 1e-6,
+                                                    source_limit=None, nplc=1):
         # Creates a voltage source configuration list for full hysteresis measurements. Minimum step size is 1 mV and VALUES ARE In mV!!!
+        # source_limit (A): current limit (ILIM) stored with every list point.
+        # None keeps the old behaviour (the *RST default limit stays active).
         terminal = self.ask(":ROUT:TERM?")
         self.reset()
         # Only re-assert the terminal if *RST changed it. Re-writing the same
@@ -809,7 +812,14 @@ class Keithley2450(KeithleyBuffer, SCPIMixin, Instrument):
         # crossings — visible as jumps/offset steps in the data.
         self.write(":SOUR:VOLT:RANG:AUTO 0")
         self.write(f":SOUR:VOLT:RANG {max(abs(Sp1), abs(Sp2)) / 1000.0:g}")
-        self.measure_current(1, curr_range, False)
+        # nplc: integration time of each sweep point (0.01-10); the
+        # default 1 is the previous hard-coded value
+        self.measure_current(nplc, curr_range, False)
+        # Source limit BEFORE the STORE loop below: each stored list point
+        # captures the source settings, limit included
+        if source_limit is not None:
+            self.compliance_current = abs(source_limit)
+            self.check_errors()
         # Enable/disable 4-wire sensing
         self.disable_source()  # Make sure source is off
         if getattr(self, 'wires', 2) == 4:
@@ -847,8 +857,11 @@ class Keithley2450(KeithleyBuffer, SCPIMixin, Instrument):
         self.write(create_buffer_cmd)
         self.buffer_size = voltages.size
 
-    def create_hysteresis_current_sweep_config_list(self, Sp1=1e-6, Sp2=-1e-6, step=1e-7, volt_range=20e-3):
+    def create_hysteresis_current_sweep_config_list(self, Sp1=1e-6, Sp2=-1e-6, step=1e-7, volt_range=20e-3,
+                                                    source_limit=None, nplc=1):
         # Creates a current source configuration list for full hysteresis measurements. Values are in Amps.
+        # source_limit (V): voltage limit (VLIM) stored with every list point.
+        # None keeps the old behaviour (the *RST default limit stays active).
         terminal = self.ask(":ROUT:TERM?")
         self.reset()
         # Only re-assert the terminal if *RST changed it. Re-writing the same
@@ -866,7 +879,12 @@ class Keithley2450(KeithleyBuffer, SCPIMixin, Instrument):
         # mid-sweep range switching, which shows up as jumps in the data.
         self.write(":SOUR:CURR:RANG:AUTO 0")
         self.write(f":SOUR:CURR:RANG {max(abs(Sp1), abs(Sp2)):g}")
-        self.measure_voltage(1, volt_range, False)
+        # nplc: integration time of each sweep point (see voltage twin)
+        self.measure_voltage(nplc, volt_range, False)
+        # Source limit BEFORE the STORE loop below (see the voltage twin)
+        if source_limit is not None:
+            self.compliance_voltage = abs(source_limit)
+            self.check_errors()
         # Enable/disable 4-wire sensing
         self.disable_source()  # Make sure source is off
         if getattr(self, 'wires', 2) == 4:
@@ -897,11 +915,18 @@ class Keithley2450(KeithleyBuffer, SCPIMixin, Instrument):
         self.write(create_buffer_cmd)
         self.buffer_size = currents.size
 
-    def run_clist_sweep(self, delay=0.0, sweep_type='voltage'):
+    def run_clist_sweep(self, delay=0.0, sweep_type='voltage', fail_abort=True):
+        # fail_abort (the sweep command's <failAbort> argument):
+        #   True  -> ON:  the 2450 stops the sweep when the source limit is
+        #                 exceeded (old behaviour, the default). The buffer is
+        #                 then shorter than buffer_size and the read below fails.
+        #   False -> OFF: the sweep runs to the end; points past the limit are
+        #                 held at the limit (normal compliance behaviour).
+        fa = 'ON' if fail_abort else 'OFF'
         if sweep_type == 'voltage':
-            sweep_run_cmd = ':SOUR:SWE:VOLT:LIST 1, ' + str(delay) + ', 1, ON, "sweepBuffer", "sourceVclist"'
+            sweep_run_cmd = ':SOUR:SWE:VOLT:LIST 1, ' + str(delay) + ', 1, ' + fa + ', "sweepBuffer", "sourceVclist"'
         elif sweep_type == 'current':
-            sweep_run_cmd = ':SOUR:SWE:CURR:LIST 1, ' + str(delay) + ', 1, ON, "sweepBuffer", "sourceIclist"'
+            sweep_run_cmd = ':SOUR:SWE:CURR:LIST 1, ' + str(delay) + ', 1, ' + fa + ', "sweepBuffer", "sourceIclist"'
         else:
             raise ValueError("sweep_type must be 'voltage' or 'current'")
         self.write(sweep_run_cmd)

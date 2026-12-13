@@ -1,6 +1,7 @@
 import sys, os
 import re
 import csv
+import inspect
 import json
 from datetime import datetime
 from pathlib import Path
@@ -57,6 +58,8 @@ except ImportError as e:
 
 # Yokogawa fixed voltage ranges (no auto-range command on either unit)
 V_RANGES = [10e-3, 100e-3, 1, 10, 30]
+
+LOOP_MODES = ("none", "gate1", "gate2", "dual", "movement", "field")
 
 GATE_KINDS = {
     "Keithley 2450": "keithley",
@@ -191,10 +194,35 @@ def pick_v_range(level):
     return V_RANGES[-1]
 
 
+MAX_LOOP_POINTS = 1_000_000  # guard against typos like a 1e-9 V gate step
+
+
 def arange_inclusive(start, end, step):
-    """np.arange from start to end inclusive; works in both directions."""
+    """Points from start towards end in steps of `step`, end included when
+    it lies on the grid; works in both directions.
+
+    The count is computed once and every point is start + i*step rounded
+    to 1e-9, so accumulated floating-point error can never push the last
+    point past `end` (np.arange gave 3.0000000000000053 for -3..3 / 0.1,
+    which the safety check then refused against a 3 V limit).
+    Raises ValueError for step <= 0 or an absurd number of points.
+    """
+    if not step > 0:
+        raise ValueError("loop step must be > 0")
     sign = 1.0 if end >= start else -1.0
-    return list(np.arange(start, end + sign * step / 2.0, sign * step))
+    n = int(np.floor(abs(end - start) / step + 1e-9)) + 1
+    if n > MAX_LOOP_POINTS:
+        raise ValueError(f"loop would have {n} points (step too small?)")
+    return [round(start + sign * step * i, 9) for i in range(n)]
+
+
+def field_points(start, end, step):
+    """Field-loop points (T). start == end is the 'go to this field' step
+    used in sequences and needs no step; otherwise like arange_inclusive
+    (step must be > 0)."""
+    if abs(end - start) < 1e-12:
+        return [round(start, 9)]
+    return arange_inclusive(start, end, step)
 
 
 def ramp_sequence(start, target, step_v):
@@ -240,6 +268,9 @@ SAFETY_DEFAULT_LIMITS = {
     'bias':  {'v_min': -0.2, 'v_max': 0.2, 'i_min': -1e-6, 'i_max': 1e-6},
     'gate1': {'v_min': -5.0, 'v_max': 5.0},
     'gate2': {'v_min': -5.0, 'v_max': 5.0},
+    # magnet field VALUE (T). The per-range ramp RATE limits are separate
+    # ('magnet_safety_limits'); both are edited in the magnet safety dialog.
+    'magnet': {'b_min': -7.5, 'b_max': 7.5},
 }
 
 _LIMIT_FIELDS = {
@@ -309,6 +340,37 @@ def check_bias_level(v, sweep_type):
     return None
 
 
+def check_field_value(b):
+    """None when the field b (T) is inside the magnet field limits, else an
+    error message. Applies to manual targets and every field-loop point."""
+    lim = load_safety_limits()['magnet']
+    if not (lim['b_min'] <= b <= lim['b_max']):
+        return (f"Field {b:g} T is outside the magnet field limits "
+                f"[{lim['b_min']:g}, {lim['b_max']:g}] T — fix the value or "
+                "change the limits (Magnet control > Safety limits...)")
+    return None
+
+
+def check_bias_compliance(compliance, sweep_type):
+    """None when the bias compliance is allowed, else a message.
+
+    The compliance is the most the device can ever see: |I| for an IV sweep
+    (A), |V| for a VI sweep (V). It must be > 0 and must not exceed the
+    saved bias limits in either polarity."""
+    lim = load_safety_limits()['bias']
+    if sweep_type == 'iv':
+        allowed, unit, what = min(-lim['i_min'], lim['i_max']), "A", "current"
+    else:
+        allowed, unit, what = min(-lim['v_min'], lim['v_max']), "V", "voltage"
+    if not compliance > 0:
+        return f"Bias compliance must be > 0 (got {compliance:g} {unit})"
+    if compliance > allowed:
+        return (f"Bias compliance {compliance:g} {unit} is larger than the "
+                f"{what} safety limit ±{allowed:g} {unit} — lower the "
+                "compliance or raise the limits (Limits button)")
+    return None
+
+
 def open_safety_limits_dialog(app, which):
     """Modal dialog for one channel's safety limits (bias / gate1 / gate2).
 
@@ -372,6 +434,9 @@ def open_safety_limits_dialog(app, which):
     ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(
         side="left", padx=4)
     ttk.Button(btns, text="Save", command=do_save).pack(side="left", padx=4)
+    # block until Save/Cancel: callers (connect) check and log the limits
+    # right after this returns, so they must see the values just saved
+    dlg.wait_window()
 
 
 # ==================== ICE-only: cryostat log reader ====================
@@ -497,8 +562,9 @@ class GateChannel:
         self.addr_combo = ttk.Combobox(ch_row, width=24)
         self.chan_combo.pack_forget()  # hidden unless a 2604B is selected
         self.addr_combo.pack(side="left", padx=(5, 0), fill="x", expand=True)
-        ttk.Button(parent, text="Connect", command=self.connect, width=9).grid(
-            row=row, column=2, padx=5)
+        self.btn_connect = ttk.Button(parent, text="Connect",
+                                      command=self.connect, width=9)
+        self.btn_connect.grid(row=row, column=2, padx=5)
         # front/rear terminal control — only functional on a Keithley 2450
         # gate (same as the bias row); inert on the Yokogawas / 2604B
         self.btn_term = tk.Button(parent, text="Term: ---", bg=COLORS["status_neutral"],
@@ -507,8 +573,9 @@ class GateChannel:
         self.btn_out = tk.Button(parent, text="Out: ---", bg=COLORS["status_neutral"], width=9,
                                  command=self.toggle_output)
         self.btn_out.grid(row=row, column=4, padx=5)
-        ttk.Button(parent, text="Reset", command=self.reset, width=7).grid(
-            row=row, column=5, padx=5)
+        self.btn_reset = ttk.Button(parent, text="Reset", command=self.reset,
+                                    width=7)
+        self.btn_reset.grid(row=row, column=5, padx=5)
 
     def build_config_panel(self, parent):
         """One half of section 2: source config + manual ramp for this gate."""
@@ -548,10 +615,12 @@ class GateChannel:
         btns.pack(fill="x", pady=(6, 0))
         self.btn_ramp = ttk.Button(btns, text="Ramp Gate", command=self.start_manual_ramp)
         self.btn_ramp.pack(side="left", padx=2)
-        ttk.Button(btns, text="Configure Source", command=self.apply_config).pack(
-            side="left", padx=2)
-        ttk.Button(btns, text="Measure Once", command=self.measure_once).pack(
-            side="left", padx=2)
+        self.btn_config = ttk.Button(btns, text="Configure Source",
+                                     command=self.apply_config)
+        self.btn_config.pack(side="left", padx=2)
+        self.btn_measure = ttk.Button(btns, text="Measure Once",
+                                      command=self.measure_once)
+        self.btn_measure.pack(side="left", padx=2)
         ttk.Button(btns, text="Safety limits...",
                    command=lambda: open_safety_limits_dialog(
                        self.app, f'gate{self.index}')).pack(
@@ -1094,10 +1163,15 @@ class GateChannel:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def instrument_widgets(self):
+        """Buttons that talk to this gate's instrument (locked while busy)."""
+        return (self.btn_connect, self.btn_term, self.btn_out, self.btn_reset,
+                self.btn_config, self.btn_measure)
+
     def restore_after_ramp(self):
-        self.btn_ramp.config(state="normal")
-        self.app.btn_abort.config(state="disabled")
-        self.app.btn_run.config(state="normal")
+        # set_idle re-enables EVERY Ramp button (both gates), RUN SWEEP,
+        # RUN SEQUENCE and the instrument buttons, and disables ABORT
+        self.app.set_idle()
         self.update_status()
 
 
@@ -1119,6 +1193,13 @@ class MagnetChannel:
     def __init__(self, app):
         self.app = app
         self.inst = None
+        # One serial conversation at a time: the driver writes a query and
+        # then reads a fixed number of bytes, so two threads talking to the
+        # MPS4G at once garble each other's replies. Every instrument call
+        # in this class holds this lock.
+        self.lock = threading.RLock()
+        # True while go_to_field drives a sweep (disconnect pauses first)
+        self.ramping = False
 
     # ============================ UI ============================
 
@@ -1201,6 +1282,11 @@ class MagnetChannel:
             field = self.read_field()
             if field is not None:
                 self.app.log(f"Magnet field: {field:.4f} T")
+                err = check_field_value(field)
+                if err:
+                    self.app.log(f"WARNING: the magnet is at {field:.4f} T, "
+                                 "outside the saved field limits (nothing "
+                                 "is driven automatically)")
         except Exception:
             pass  # status read is best-effort; connection itself succeeded
         # per-range safety limits are set once, right after connecting
@@ -1216,10 +1302,16 @@ class MagnetChannel:
         the magnet ("Access denied").
         """
         if self.inst is not None:
-            try:
-                self.inst.close()
-            except Exception:
-                pass
+            if self.ramping:
+                # closing mid-ramp (e.g. the program window): stop the magnet
+                # first so it does not keep sweeping unattended
+                self.pause()
+            with self.lock:
+                try:
+                    self.inst.close()
+                except Exception:
+                    pass
+                self.inst = None
             self.app.log("Magnet disconnected (COM port released)")
         self.inst = None
         self.btn_connect.config(text="Connect")
@@ -1232,7 +1324,8 @@ class MagnetChannel:
         if self.inst is None:
             return None
         try:
-            field = float(self.inst.magnet_field)
+            with self.lock:
+                field = float(self.inst.magnet_field)
             self.app.root.after(0, lambda: self.lbl_status.config(
                 text=f"B: {field:.4f} T"))
             return field
@@ -1261,8 +1354,7 @@ class MagnetChannel:
         (saved by the magnet setup dialog); defaults if missing/unreadable."""
         limits = dict(MAGNET_DEFAULT_SAFETY_RATES)
         try:
-            path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "instrument_overrides.json")
+            path = _theme_overrides_path()
             with open(path, "r", encoding="utf-8") as f:
                 saved = json.load(f).get("magnet_safety_limits") or {}
             for i in range(5):
@@ -1279,8 +1371,7 @@ class MagnetChannel:
     SAFETY_RATE_MAX = 0.5      # T/min — highest editable safety rate
 
     def _overrides_path(self):
-        return os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "instrument_overrides.json")
+        return _theme_overrides_path()
 
     def _save_safety_limits(self, limits):
         """Merge per-range safety limits into instrument_overrides.json
@@ -1330,15 +1421,16 @@ class MagnetChannel:
         lower_t = 0.0
         for i in range(5):
             rng_a = rate_a_s = None
-            if self.inst is not None:  # live readout from the connected magnet
-                try:
-                    rng_a = float(getattr(self.inst, f"current_range{i}"))
-                except Exception:
-                    rng_a = None
-                try:
-                    rate_a_s = float(getattr(self.inst, f"current_rate{i}"))
-                except Exception:
-                    rate_a_s = None
+            with self.lock:
+                if self.inst is not None:  # live readout from the magnet
+                    try:
+                        rng_a = float(getattr(self.inst, f"current_range{i}"))
+                    except Exception:
+                        rng_a = None
+                    try:
+                        rate_a_s = float(getattr(self.inst, f"current_rate{i}"))
+                    except Exception:
+                        rate_a_s = None
 
             if rng_a is not None:
                 span = f"{lower_t:.3f} – {rng_a / A_PER_T:.3f}"
@@ -1357,14 +1449,35 @@ class MagnetChannel:
             ent.grid(row=i + 2, column=4, padx=6, pady=1)
             entries[i] = ent
 
+        # field VALUE limits (T): manual targets and every field-loop point
+        # outside them are refused before the magnet moves
+        blim = load_safety_limits()['magnet']
+        bf = ttk.Frame(dlg)
+        bf.grid(row=7, column=0, columnspan=5, padx=10, pady=(8, 0), sticky="w")
+        ttk.Label(bf, text="Field limits (T):   B min").pack(side="left")
+        ent_bmin = ttk.Entry(bf, width=8)
+        ent_bmin.insert(0, f"{blim['b_min']:g}")
+        ent_bmin.pack(side="left", padx=4)
+        ttk.Label(bf, text="B max").pack(side="left", padx=(8, 0))
+        ent_bmax = ttk.Entry(bf, width=8)
+        ent_bmax.insert(0, f"{blim['b_max']:g}")
+        ent_bmax.pack(side="left", padx=4)
+        ttk.Label(bf, text="targets outside are refused",
+                  style="Muted.TLabel").pack(side="left", padx=8)
+
         status = ttk.Label(dlg, text="", foreground=COLORS["abort"])
         status.grid(row=8, column=0, columnspan=5, padx=10, sticky="w")
 
         def do_save():
             try:
                 limits = {i: float(entries[i].get()) for i in range(5)}
+                b_min = float(ent_bmin.get())
+                b_max = float(ent_bmax.get())
             except ValueError:
                 status.config(text="All safety limits must be numbers")
+                return
+            if not (b_min <= 0 <= b_max and b_min < b_max):
+                status.config(text="Field limits: need B min <= 0 <= B max")
                 return
             for v in limits.values():
                 if not (self.SAFETY_RATE_MIN <= v <= self.SAFETY_RATE_MAX):
@@ -1380,67 +1493,273 @@ class MagnetChannel:
                     return
             try:
                 self._save_safety_limits(limits)
+                all_limits = load_safety_limits()
+                all_limits['magnet'] = {'b_min': b_min, 'b_max': b_max}
+                save_safety_limits(all_limits)
             except Exception as e:
                 messagebox.showerror("Save failed", str(e), parent=dlg)
                 return
             self.app.log("Magnet safety limits saved: "
-                         + ", ".join(f"R{i}={limits[i]:g} T/min" for i in range(5)))
+                         + ", ".join(f"R{i}={limits[i]:g} T/min" for i in range(5))
+                         + f"; field [{b_min:g}, {b_max:g}] T")
             dlg.destroy()
 
         btns = ttk.Frame(dlg)
         btns.grid(row=9, column=0, columnspan=5, padx=10, pady=10, sticky="e")
         ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="left", padx=4)
         ttk.Button(btns, text="Save", command=do_save).pack(side="left", padx=4)
+        dlg.wait_window()
+
+    # ==================== FIELD RAMPS ====================
+
+    FIELD_ARRIVE_T = 0.0005        # |B - target| that counts as arrived (0.5 mT)
+    FIELD_POLL_S = 0.5             # field polling interval during a ramp
+    FIELD_TIMEOUT_FACTOR = 1.5     # timeout = factor x expected time + margin
+    FIELD_TIMEOUT_MARGIN_S = 120.0
+    PAUSED_WORDS = ("paus", "standby", "hold")   # SWEEP? replies = not sweeping
 
     def apply_rate(self, rate_tmin):
         """Set every range's charge rate to `rate_tmin` (T/min), clamped to
         that range's safety limit — the sweep runs as fast as allowed, never
-        faster (same semantics as the ICE procedures). Returns the original
-        per-range rates (A/s) to hand to restore_rates()."""
-        originals = {}
+        faster (same semantics as the ICE procedures).
+
+        Returns (originals, applied): the original per-range rates (A/s, for
+        restore_rates) and the applied per-range rates (T/min). All originals
+        are read before anything is changed."""
         limits = self._safety_rates()
-        for i in range(5):
-            originals[i] = float(getattr(self.inst, f"current_rate{i}"))
-            applied = min(abs(rate_tmin), limits[i])
-            rate_a_s = applied * A_PER_T / 60.0
-            setattr(self.inst, f"current_rate{i}", rate_a_s)
-            if applied < abs(rate_tmin):
-                self.app.log(f"Range {i}: requested {rate_tmin:g} T/min exceeds "
-                             f"safety limit {limits[i]:g} T/min — clamped")
-        return originals
+        originals, applied = {}, {}
+        with self.lock:
+            for i in range(5):
+                originals[i] = float(getattr(self.inst, f"current_rate{i}"))
+            for i in range(5):
+                applied[i] = min(abs(rate_tmin), limits[i])
+                setattr(self.inst, f"current_rate{i}",
+                        applied[i] * A_PER_T / 60.0)
+                if applied[i] < abs(rate_tmin):
+                    self.app.log(f"Range {i}: requested {rate_tmin:g} T/min "
+                                 f"exceeds safety limit {limits[i]:g} T/min "
+                                 "— clamped")
+        return originals, applied
 
     def restore_rates(self, originals):
         """Restore the original per-range charge rates (A/s)."""
-        for i, r in originals.items():
-            try:
-                setattr(self.inst, f"current_rate{i}", r)
-            except Exception:
-                pass
+        with self.lock:
+            for i, r in originals.items():
+                try:
+                    setattr(self.inst, f"current_rate{i}", r)
+                except Exception:
+                    pass
 
-    def go_to_field(self, target_t, rate_tmin, progress=None):
+    def _range_bounds_t(self):
+        """Upper |B| (T) of ranges 0-3 from the instrument, or None."""
+        try:
+            with self.lock:
+                amps = [float(getattr(self.inst, f"current_range{i}"))
+                        for i in range(4)]
+            return [a / A_PER_T for a in amps]
+        except Exception:
+            return None
+
+    @staticmethod
+    def _ramp_time_s(b0, b1, applied, bounds):
+        """Expected time (s) to sweep b0 -> b1 at the applied per-range
+        rates (T/min). Without range bounds: the slowest applied rate."""
+        span = abs(b1 - b0)
+        if span == 0:
+            return 0.0
+        if not bounds:
+            return span / max(min(applied.values()), 1e-9) * 60.0
+        n = 400
+        t = 0.0
+        for k in range(n):
+            b = abs(b0 + (b1 - b0) * (k + 0.5) / n)
+            i = next((j for j, ub in enumerate(bounds) if b <= ub), 4)
+            t += (span / n) / max(applied[i], 1e-9) * 60.0
+        return t
+
+    def pause(self):
+        """Send SWEEP PAUSE and check the supply's SWEEP? reply.
+
+        Returns True only when the reply says the supply is not sweeping
+        (paused / standby / hold). The reply is always logged, so the first
+        real test shows exactly what the 4G reports."""
+        if self.inst is None:
+            return False
+        for _attempt in range(2):
+            try:
+                with self.lock:
+                    self.inst.sweep_mode = "PAUSE"
+                    time.sleep(0.2)
+                    status = str(self.inst.sweep_mode).strip()
+                self.app.log(f"Magnet: SWEEP PAUSE sent; supply reports "
+                             f"'{status}'")
+                if any(w in status.lower() for w in self.PAUSED_WORDS):
+                    return True
+            except Exception as e:
+                self.app.log(f"Magnet pause error: {e}")
+        return False
+
+    HEATER_WARMUP_S = 600.0     # wait after switching the heater ON (10 min)
+    HEATER_MATCH_A = 0.1        # max |supply output - magnet current| (A) to
+                                # allow switching the heater ON (~10 mT)
+
+    def _heater_state(self):
+        """'ON', 'OFF' or None (unreadable). The driver returns the PSHTR?
+        reply after the echo; the ICE procedures treat '0' as OFF."""
+        for _attempt in range(3):
+            try:
+                with self.lock:
+                    raw = str(self.inst.persistent_switch_heater).strip()
+            except Exception:
+                raw = None
+            if raw in ("0", "OFF", "Off", "off"):
+                return "OFF"
+            if raw in ("1", "ON", "On", "on"):
+                return "ON"
+            time.sleep(0.2)
+        return None
+
+    def ensure_heater_on(self):
+        """Make sure the persistent switch heater is ON before the supply
+        ramps (with it OFF the supply ramps but the magnet does not follow).
+
+        Heater OFF: switch it ON and wait HEATER_WARMUP_S (10 min, as in the
+        ICE procedures) — but ONLY when the supply output current matches
+        the magnet current; switching the heater on while they differ can
+        quench the magnet. Returns True when the heater is ON, False when
+        ABORT was pressed during the warm-up. Raises RuntimeError when the
+        heater state is unreadable or the currents do not match (the heater
+        is then left OFF and nothing is ramped)."""
+        state = self._heater_state()
+        if state == "ON":
+            return True
+        if state is None:
+            raise RuntimeError(
+                "Could not read the persistent switch heater state — field "
+                "ramp refused. Check the magnet supply.")
+        # heater OFF: compare supply output with the magnet current
+        try:
+            with self.lock:
+                i_out = float(self.inst.ps_output)
+                i_mag = float(self.inst.magnet_field) * A_PER_T
+        except Exception as e:
+            raise RuntimeError(
+                "Persistent switch heater is OFF and the supply / magnet "
+                f"currents could not be read ({e}) — field ramp refused; the "
+                "heater was NOT switched on.")
+        if abs(i_out - i_mag) > self.HEATER_MATCH_A:
+            raise RuntimeError(
+                f"Persistent switch heater is OFF and the supply output "
+                f"({i_out:.3f} A) does not match the magnet current "
+                f"({i_mag:.3f} A). Switching the heater on now could quench "
+                "the magnet — match the currents first (front panel), then "
+                "try again. The heater was NOT switched on.")
+        self.app.log(f"Persistent switch heater is OFF (supply {i_out:.3f} A = "
+                     f"magnet {i_mag:.3f} A): switching it ON and waiting "
+                     f"{self.HEATER_WARMUP_S / 60:g} min ...")
+        with self.lock:
+            self.inst.persistent_switch_heater = 'ON'
+        t_end = time.time() + self.HEATER_WARMUP_S
+        last_shown = None
+        while time.time() < t_end:
+            if self.app.stop_event.is_set():
+                self.app.log("Heater warm-up aborted — heater left ON, "
+                             "magnet not ramped")
+                return False
+            left = int(t_end - time.time())
+            if left != last_shown and left % 10 == 0:
+                self.app._progress(f"Switch heater warming up: {left} s left")
+                last_shown = left
+            time.sleep(min(0.5, max(0.0, t_end - time.time())))
+        if self._heater_state() != "ON":
+            raise RuntimeError("Persistent switch heater did not report ON "
+                               "after the warm-up — field ramp refused")
+        self.app.log("Heater warm-up complete")
+        return True
+
+    def go_to_field(self, target_t, rate_tmin, progress=None, settle=0.0):
         """Sweep to `target_t` T at `rate_tmin` T/min (safety-clamped).
 
-        Blocking; polls the field every 0.5 s, aborts on stop_event.
-        Returns True when the target is reached, False on abort/failure.
+        Blocking. Returns True once the magnet holds at the target and the
+        settle time has passed, False on ABORT. On ABORT and on timeout the
+        supply is PAUSED (SWEEP PAUSE): the field stays where it is. The
+        original per-range rates are restored only once the magnet is known
+        to have stopped; otherwise the safety-limited rates stay active and
+        a warning is logged.
+
+        The persistent switch heater is checked first (ensure_heater_on):
+        if it is OFF it is switched ON and the program waits 10 min before
+        ramping; ABORT during that wait returns False without ramping.
+
+        Raises ValueError for a target outside the field limits and
+        RuntimeError when the ramp takes far longer than expected or the
+        heater cannot safely be switched on.
         """
-        originals = self.apply_rate(rate_tmin)
+        err = check_field_value(target_t)
+        if err:
+            raise ValueError(err)
+        if not self.ensure_heater_on():
+            return False
+        with self.lock:
+            start_t = float(self.inst.magnet_field)
+        originals, applied = self.apply_rate(rate_tmin)
+        bounds = self._range_bounds_t()
+        expected = self._ramp_time_s(start_t, target_t, applied, bounds)
+        t0 = time.time()
+        deadline = (t0 + self.FIELD_TIMEOUT_FACTOR * expected
+                    + self.FIELD_TIMEOUT_MARGIN_S)
+        stopped = False          # True once the magnet is known not to sweep
+        self.ramping = True
         try:
-            self.inst.go_to_target_field(target_t)
-            tol = max(0.005, abs(target_t) * 0.005)
+            with self.lock:
+                self.inst.go_to_target_field(target_t)
+            prev = None
+            field = start_t
             while True:
                 if self.app.stop_event.is_set():
+                    stopped = self.pause()
                     return False
-                time.sleep(0.5)
+                if time.time() > deadline:
+                    stopped = self.pause()
+                    raise RuntimeError(
+                        f"Field ramp to {target_t:g} T did not arrive within "
+                        f"{time.time() - t0:.0f} s (expected about "
+                        f"{expected:.0f} s; last reading {field:.4f} T) — "
+                        + ("magnet paused" if stopped
+                           else "PAUSE NOT CONFIRMED, check the supply"))
+                time.sleep(self.FIELD_POLL_S)
                 try:
-                    field = float(self.inst.magnet_field)
+                    with self.lock:
+                        field = float(self.inst.magnet_field)
                 except Exception:
                     continue  # transient serial glitch: keep polling
                 if progress:
                     progress(field)
-                if abs(field - target_t) <= tol:
-                    return True
+                near = abs(field - target_t) <= self.FIELD_ARRIVE_T
+                # arrived = two consecutive readings at the target
+                if near and prev is not None:
+                    break
+                prev = field if near else None
+            # The 4G sweeps the last <= 0.5 mT and then HOLDS at the limit.
+            # Wait for that remainder (at the applied rate) and for the
+            # settle time before the caller measures or the rates go back.
+            creep = self._ramp_time_s(field, target_t, applied, bounds) + 1.0
+            t_end = time.time() + max(settle, min(creep, 300.0))
+            while time.time() < t_end:
+                if self.app.stop_event.is_set():
+                    stopped = self.pause()
+                    return False
+                time.sleep(min(0.2, max(0.0, t_end - time.time())))
+            stopped = True
+            return True
         finally:
-            self.restore_rates(originals)
+            self.ramping = False
+            if stopped:
+                self.restore_rates(originals)
+            else:
+                self.app.log("WARNING: magnet stop not confirmed — the "
+                             "per-range rates stay at the safety-limited "
+                             "values; check the supply")
 
 
 class IVVISweeperImproved:
@@ -1463,6 +1782,13 @@ class IVVISweeperImproved:
         self._sequence_steps = []
         self._sequence_path = ""
         self._seq_abort = False
+        # True while a sweep / sequence / manual ramp owns the instruments
+        # (set by set_busy, cleared by set_idle — both on the Tk thread)
+        self._busy = False
+        # True while _run_sequence_thread runs: the per-sweep cleanup in
+        # _run_sweep_thread must then leave the busy state alone, otherwise
+        # ABORT is disabled after the first sweep of a sequence
+        self._in_sequence = False
         # end-of-sweep IV/VI plot window: created on first use; ONE shared
         # window whose curve is replaced by every finished sweep (so gate /
         # field loops do not open a window per point)
@@ -1478,7 +1804,9 @@ class IVVISweeperImproved:
             'iv_delay': "0.01", 'iv_compliance': "1e-6",
             # VI sweep (current source)
             'vi_sp1': "1e-6", 'vi_sp2': "-1e-6", 'vi_step': "1e-7",
-            'vi_delay': "0.01", 'vi_compliance': "1",
+            # compliance (V) must fit inside the default bias voltage limit
+            # of ±0.2 V — the sweep now refuses a larger compliance
+            'vi_delay': "0.01", 'vi_compliance': "0.2",
             # Bias source config
             'bias_nplc': "1",
             # Gate loop (shared ramp/settle settings)
@@ -1492,7 +1820,7 @@ class IVVISweeperImproved:
             # Manual magnet control + field loop (ICE only)
             'mag_rate': "0.1", 'mag_target': "0",
             'field_start': "0", 'field_end': "1", 'field_step': "0.1",
-            'field_rate': "0.1",
+            'field_rate': "0.1", 'field_settle': "5",
             'save_dir': "", 'file_prefix': "",
         }
         for i in (1, 2):
@@ -1556,14 +1884,18 @@ class IVVISweeperImproved:
         ttk.Label(conn, text="Bias (Keithley 2450):").grid(row=0, column=0, padx=5, pady=2, sticky="e")
         self.bias_combo = ttk.Combobox(conn, width=24)
         self.bias_combo.grid(row=0, column=1, padx=5, pady=2, sticky="ew")
-        ttk.Button(conn, text="Connect", command=self.connect_bias, width=9).grid(row=0, column=2, padx=5)
+        self.btn_bias_connect = ttk.Button(conn, text="Connect",
+                                           command=self.connect_bias, width=9)
+        self.btn_bias_connect.grid(row=0, column=2, padx=5)
         self.btn_bias_term = tk.Button(conn, text="Term: ---", bg=COLORS["status_neutral"], width=10,
                                        command=self.toggle_bias_terminals)
         self.btn_bias_term.grid(row=0, column=3, padx=5)
         self.btn_bias_out = tk.Button(conn, text="Out: ---", bg=COLORS["status_neutral"], width=9,
                                       command=self.toggle_bias_output)
         self.btn_bias_out.grid(row=0, column=4, padx=5)
-        ttk.Button(conn, text="Reset", command=self.reset_bias, width=7).grid(row=0, column=5, padx=5)
+        self.btn_bias_reset = ttk.Button(conn, text="Reset",
+                                         command=self.reset_bias, width=7)
+        self.btn_bias_reset.grid(row=0, column=5, padx=5)
         ttk.Button(conn, text="Limits", width=7,
                    command=lambda: open_safety_limits_dialog(self, 'bias')).grid(
                        row=0, column=6, padx=5)
@@ -1579,8 +1911,12 @@ class IVVISweeperImproved:
 
         btns = ttk.Frame(conn)
         btns.grid(row=4, column=0, columnspan=6, pady=5)
-        ttk.Button(btns, text="Scan Instruments", command=self.refresh_instruments).pack(side="left", padx=10)
-        ttk.Button(btns, text="Refresh Status", command=self.refresh_all_status).pack(side="left", padx=10)
+        self.btn_scan = ttk.Button(btns, text="Scan Instruments",
+                                   command=self.refresh_instruments)
+        self.btn_scan.pack(side="left", padx=10)
+        self.btn_refresh = ttk.Button(btns, text="Refresh Status",
+                                      command=self.refresh_all_status)
+        self.btn_refresh.pack(side="left", padx=10)
 
         # === 2. GATE SOURCES + ENVIRONMENT (Gate 1 | Gate 2 | Field & Temp) ===
         gates = ttk.LabelFrame(instruments,
@@ -1859,15 +2195,16 @@ class IVVISweeperImproved:
         self.btn_mag_go = ttk.Button(rowm2, text="Go to target",
                                      command=self.start_manual_field_ramp)
         self.btn_mag_go.pack(side="left")
-        ttk.Button(rowm2, text="Safety limits...",
-                   command=self.magnet.open_safety_dialog).pack(side="left", padx=6)
+        self.btn_mag_safety = ttk.Button(rowm2, text="Safety limits...",
+                                         command=self.magnet.open_safety_dialog)
+        self.btn_mag_safety.pack(side="left", padx=6)
         self.lbl_mag_status = ttk.Label(mctl, text="B: --- T",
                                         font=("Consolas", 9))
         self.lbl_mag_status.pack(anchor="w", pady=(4, 0))
         ttk.Label(mctl, text="The rate is applied to every range, clamped to the "
                              "per-range safety limits ('Safety limits...' button "
                              "or the dialog shown at connect).\n"
-                             "ABORT stops the ramp (field left where it is).",
+                             "ABORT pauses the magnet (field left where it is).",
                   style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
 
         flo = ttk.LabelFrame(mtab, text="Field loop (bias sweep at each field)",
@@ -1899,6 +2236,11 @@ class IVVISweeperImproved:
         self.ent_field_rate = ttk.Entry(rowf2, width=8)
         self.ent_field_rate.insert(0, self.saved_params['field_rate'])
         self.ent_field_rate.pack(side="left", padx=3)
+        # wait after the magnet holds at each field point, before the sweep
+        ttk.Label(rowf2, text="Settle (s):").pack(side="left", padx=(14, 0))
+        self.ent_field_settle = ttk.Entry(rowf2, width=6)
+        self.ent_field_settle.insert(0, self.saved_params['field_settle'])
+        self.ent_field_settle.pack(side="left", padx=3)
         self.lbl_field_points = ttk.Label(rowf2, text="",
                                           font=("Arial", 9, "bold"))
         self.lbl_field_points.pack(side="left", padx=25)
@@ -1909,8 +2251,9 @@ class IVVISweeperImproved:
             variable=self.return_field_var)
         self.chk_return_field.pack(anchor="w", pady=(4, 0))
         ttk.Label(flo, text="Forward sweep from Start to End. The field is swept "
-                            "back to 0 T\nafter the loop only when 'Return field "
-                            "to 0 T after loop' above is checked.",
+                            "back to 0 T only when 'Return field\nto 0 T after "
+                            "loop' is checked AND the loop completed. ABORT "
+                            "pauses the magnet\nwhere it is.",
                   style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
         for e in (self.ent_field_start, self.ent_field_end,
                   self.ent_field_step, self.ent_field_rate):
@@ -1989,7 +2332,7 @@ class IVVISweeperImproved:
                            "(missing keys = GUI values). Keys: name, type "
                            "(sweep/wait), repeat, save_subdir, prefix, mode, "
                            "sweep_type,\n"
-                           "bias {sp1,sp2,step,delay,compliance}, gates {g1/g2 "
+                           "bias {sp1,sp2,step,delay,compliance,nplc}, gates {g1/g2 "
                            "{start,end,step,compliance,nplc,target}}, field "
                            "{start,end,step,rate}, settle, loop_ramp_step (mV),\n"
                            "loop_ramp_delay, points (movement), dual_outer, "
@@ -2123,9 +2466,9 @@ class IVVISweeperImproved:
                         variable=self.doc_temp_var).pack(anchor="w", pady=1)
         btns = ttk.Frame(box)
         btns.pack(fill="x", pady=(6, 0))
-        ttk.Button(btns, text="Read Field",
-                   command=self.magnet.read_field_button).pack(
-            side="left", padx=2)
+        self.btn_read_field = ttk.Button(btns, text="Read Field",
+                                         command=self.magnet.read_field_button)
+        self.btn_read_field.pack(side="left", padx=2)
         ttk.Button(btns, text="Read Temp",
                    command=self.read_temperature_once).pack(
             side="left", padx=2)
@@ -2181,7 +2524,8 @@ class IVVISweeperImproved:
         # field loop entries live in the Magnet control tab
         state_f = "normal" if mode == "field" else "disabled"
         for e in (self.ent_field_start, self.ent_field_end,
-                  self.ent_field_step, self.ent_field_rate):
+                  self.ent_field_step, self.ent_field_rate,
+                  self.ent_field_settle):
             e.config(state=state_f)
         # nesting order only relevant for the dual 2D loop
         order_state = "normal" if mode == "dual" else "disabled"
@@ -2236,9 +2580,9 @@ class IVVISweeperImproved:
                 inner = "G2" if outer == "G1" else "G1"
                 text = f"{n1} x {n2} = {n1 * n2} bias sweeps ({outer} outer, {inner} inner)"
             elif mode == "field":
-                nf = len(arange_inclusive(float(self.ent_field_start.get()),
-                                          float(self.ent_field_end.get()),
-                                          abs(float(self.ent_field_step.get()))))
+                nf = len(field_points(float(self.ent_field_start.get()),
+                                      float(self.ent_field_end.get()),
+                                      abs(float(self.ent_field_step.get()))))
                 text = f"{nf} bias sweeps (field loop)"
             else:  # movement: one common point count for both gates
                 n = int(float(self.ent_loop_points.get()))
@@ -2279,13 +2623,47 @@ class IVVISweeperImproved:
     def _progress(self, text):
         self.root.after(0, lambda: self.lbl_progress.config(text=text))
 
+    def _instrument_widgets(self):
+        """Every button that talks to an instrument. They are locked while a
+        sweep / sequence / manual ramp runs: a second thread on the same
+        VISA session or COM port can swap replies, and Reset / Out / a
+        manual field ramp mid-loop would disturb the measurement."""
+        widgets = [self.btn_bias_connect, self.btn_bias_term,
+                   self.btn_bias_out, self.btn_bias_reset,
+                   self.btn_scan, self.btn_refresh,
+                   # magnet: every control that talks to the MPS4G
+                   self.magnet.btn_connect, self.btn_read_field,
+                   self.btn_mag_go, self.btn_mag_safety]
+        for ch in self.gates:
+            widgets.extend(ch.instrument_widgets())
+        return widgets
+
     def set_busy(self):
-        """Shared busy state for manual gate ramps and sweeps."""
+        """Shared busy state for manual gate / field ramps, sweeps and
+        sequences. Must be called on the Tk thread."""
+        self._busy = True
         self.btn_run.config(state="disabled")
+        self.btn_seq_run.config(state="disabled")
         self.btn_abort.config(state="normal")
         for ch in self.gates:
             ch.btn_ramp.config(state="disabled")
+        for w in self._instrument_widgets():
+            w.config(state="disabled")
         self.stop_event.clear()
+
+    def set_idle(self):
+        """Undo set_busy. Must run on the Tk thread (use root.after from a
+        worker). The ONLY place that re-enables the run buttons, so every
+        run path (sweep, sequence, manual gate or field ramp) restores the
+        same state."""
+        self._busy = False
+        self.btn_run.config(state="normal")
+        self.btn_seq_run.config(state="normal")
+        self.btn_abort.config(state="disabled")
+        for ch in self.gates:
+            ch.btn_ramp.config(state="normal")
+        for w in self._instrument_widgets():
+            w.config(state="normal")
 
     # ==================== CONNECTION ====================
 
@@ -2481,6 +2859,7 @@ class IVVISweeperImproved:
             step = abs(float(pick(bias_ov, 'step', self.ent_step)))
             delay = float(pick(bias_ov, 'delay', self.ent_delay))
             compliance = float(pick(bias_ov, 'compliance', self.ent_compliance))
+            nplc = float(pick(bias_ov, 'nplc', self.ent_bias_nplc))
         except ValueError:
             raise ValueError("Invalid numeric parameters")
 
@@ -2497,19 +2876,42 @@ class IVVISweeperImproved:
 
         sweep_type = str(ov.get('sweep_type', self.sweep_type_var.get()))
         mode = str(ov.get('mode', self.loop_mode_var.get()))
+        if mode not in LOOP_MODES:
+            raise ValueError(f"Unknown loop mode '{mode}' "
+                             f"(use one of: {', '.join(LOOP_MODES)})")
+        if sweep_type not in ("iv", "vi"):
+            raise ValueError(f"Unknown sweep_type '{sweep_type}' (use iv or vi)")
+        if not step > 0:
+            raise ValueError("Bias step must be > 0")
+        if delay < 0:
+            raise ValueError("Bias delay must be >= 0")
+        if not 0.01 <= nplc <= 10:
+            raise ValueError(f"Bias NPLC must be between 0.01 and 10 (got {nplc:g})")
         # SAFETY: bias setpoints must be inside the saved limits (the sweep
         # also passes through 0, which the limits always contain)
         for v, lbl in ((sp1, 'Sp1'), (sp2, 'Sp2')):
             err = check_bias_level(v, sweep_type)
             if err:
                 raise ValueError(f"{lbl}: {err}")
+        # SAFETY: the compliance is the real source limit now (ILIM / VLIM),
+        # so it must fit inside the saved bias limits too
+        err = check_bias_compliance(compliance, sweep_type)
+        if err:
+            raise ValueError(err)
         # plain-sweep mode: gates are NEVER driven by the sweep (control them
         # manually via section 2). The checkboxes only choose which gate
         # voltages get documented as columns in the file.
         record_gates = []
         if mode == "none":
             if 'record_gates' in ov:
-                record_gates = [int(g) for g in ov['record_gates']]
+                try:
+                    record_gates = [int(g) for g in ov['record_gates']]
+                except (TypeError, ValueError):
+                    raise ValueError("record_gates must be a list like [1, 2]")
+                bad = [g for g in record_gates if g not in (1, 2)]
+                if bad:
+                    raise ValueError(f"record_gates: no gate {bad[0]} "
+                                     "(only 1 and 2 exist)")
             else:
                 record_gates = [gi for gi in (1, 2)
                                 if (self.rec_g1_var.get() if gi == 1
@@ -2531,7 +2933,7 @@ class IVVISweeperImproved:
                 g2e = float(pick(g2ov, 'end', self.ent_g2_end))
             except ValueError as e:
                 raise ValueError(f"Invalid gate loop parameters: {e}")
-            if ramp_step == 0 or ramp_delay < 0 or settle < 0:
+            if not ramp_step > 0 or ramp_delay < 0 or settle < 0:
                 raise ValueError("Gate loop ramp step must be non-zero; "
                                  "settle and ramp delay must be >= 0")
 
@@ -2545,41 +2947,51 @@ class IVVISweeperImproved:
                 fe = float(pick(field_ov, 'end', self.ent_field_end))
                 fstep = abs(float(pick(field_ov, 'step', self.ent_field_step)))
                 frate = float(pick(field_ov, 'rate', self.ent_field_rate))
+                fsettle = float(pick(field_ov, 'settle', self.ent_field_settle))
             except ValueError as e:
                 raise ValueError(f"Invalid field loop parameters: {e}")
             if frate <= 0:
                 raise ValueError("Field sweep rate must be > 0")
-            fields = arange_inclusive(fst, fe, fstep)
+            if fsettle < 0:
+                raise ValueError("Field settle time must be >= 0")
+            try:
+                fields = field_points(fst, fe, fstep)
+            except ValueError as e:
+                raise ValueError(f"Invalid field loop parameters: {e}")
             if not fields:
                 raise ValueError("Field loop produces no points")
+            # SAFETY: every field point inside the magnet field limits
+            for b in fields:
+                err = check_field_value(b)
+                if err:
+                    raise ValueError(err)
         else:
             fields = []
             frate = 0.1
+            fsettle = 0.0
 
         if mode not in ("none", "field"):
             need = {"gate1": [1], "gate2": [2], "dual": [1, 2], "movement": [1, 2]}[mode]
             for gi in need:
                 if self.gates[gi - 1].inst is None:
                     raise ValueError(f"Loop mode requires Gate {gi} to be connected")
-                ch = self.gates[gi - 1]
-                gov = g1ov if gi == 1 else g2ov
-                try:
-                    gate_cfg[f'g{gi}_compliance'] = float(
-                        pick(gov, 'compliance', ch.ent_compliance))
-                    gate_cfg[f'g{gi}_nplc'] = float(
-                        pick(gov, 'nplc', ch.ent_nplc))
-                except ValueError:
-                    raise ValueError(f"Invalid gate {gi} compliance/NPLC parameters")
 
             def held_value(gi):
                 """Constant voltage for a connected but non-looped gate."""
                 gov = g2ov if gi == 2 else g1ov
-                if 'target' in gov:
-                    return float(gov['target'])
                 ch = self.gates[gi - 1]
                 if ch.inst is None:
+                    if 'target' in gov:
+                        raise ValueError(f"the step sets a target for Gate {gi}, "
+                                         f"but Gate {gi} is not connected")
                     return None
-                return float(ch.ent_target.get())  # may raise ValueError
+                if 'target' in gov:
+                    return float(gov['target'])
+                try:
+                    return float(ch.ent_target.get())
+                except ValueError:
+                    raise ValueError(f"Invalid held Gate {gi} target (enter a "
+                                     "valid Target in section 2)")
 
             try:
                 if mode in ("gate1", "dual"):
@@ -2614,12 +3026,32 @@ class IVVISweeperImproved:
                     npts = int(float(pick(ov, 'points', self.ent_loop_points)))
                     if npts < 1:
                         raise ValueError("Movement loop needs at least 1 point")
-                    list1 = list(np.linspace(g1s, g1e, npts))
-                    list2 = list(np.linspace(g2s, g2e, npts))
+                    if npts > MAX_LOOP_POINTS:
+                        raise ValueError(f"Movement loop: {npts} points is too many")
+                    list1 = [round(float(v), 9)
+                             for v in np.linspace(g1s, g1e, npts)]
+                    list2 = [round(float(v), 9)
+                             for v in np.linspace(g2s, g2e, npts)]
                     points = list(zip(list1, list2))
             except ValueError as e:
-                raise ValueError(f"Invalid held-gate target (enter a valid Target "
-                                 f"in section 2): {e}")
+                raise ValueError(f"Invalid gate loop parameters: {e}")
+
+            # compliance / NPLC for EVERY gate the run drives — the held
+            # gate of a single-gate loop included (before, only the looped
+            # gate was parsed, so a Gate 1 loop with Gate 2 connected died
+            # with KeyError 'g2_compliance' before the first sweep)
+            for gi in (1, 2):
+                if all(pt[gi - 1] is None for pt in points):
+                    continue
+                ch = self.gates[gi - 1]
+                gov = g1ov if gi == 1 else g2ov
+                try:
+                    gate_cfg[f'g{gi}_compliance'] = float(
+                        pick(gov, 'compliance', ch.ent_compliance))
+                    gate_cfg[f'g{gi}_nplc'] = float(
+                        pick(gov, 'nplc', ch.ent_nplc))
+                except ValueError:
+                    raise ValueError(f"Invalid gate {gi} compliance/NPLC parameters")
 
         # SAFETY: every programmed gate voltage (loop points and held-gate
         # targets, sequence overrides included) must be inside the saved
@@ -2641,11 +3073,13 @@ class IVVISweeperImproved:
                                    self.ent_delay, self.ent_compliance]):
             self.saved_params[key] = ent.get()
         self.saved_params['save_dir'] = self.ent_dir.get()
+        self.saved_params['bias_nplc'] = self.ent_bias_nplc.get()
         self.saved_params['file_prefix'] = prefix
 
         params = {
             'sp1': sp1, 'sp2': sp2, 'step': step, 'delay': delay,
-            'compliance': compliance, 'save_dir': save_dir, 'prefix': prefix,
+            'compliance': compliance, 'nplc': nplc,
+            'save_dir': save_dir, 'prefix': prefix,
             'sweep_type': sweep_type,
             'mode': mode, 'points': points, 'settle': settle,
             'loop_ramp_step': ramp_step, 'loop_ramp_delay': ramp_delay,
@@ -2654,6 +3088,7 @@ class IVVISweeperImproved:
             'record_gates': record_gates,
             'fields': fields,
             'field_rate': frate if mode == "field" else 0.1,
+            'field_settle': fsettle,
             'held_readback': (flag('held_readback', self.held_readback_var)
                               and mode in ("gate1", "gate2")),
             'return_gates': (flag('return_gates', self.return_gates_var)
@@ -2711,6 +3146,10 @@ class IVVISweeperImproved:
                     float(s.get("seconds", 0))
                 except (TypeError, ValueError):
                     raise ValueError(f"step {i + 1}: 'seconds' must be a number")
+            if str(s.get("mode", "none")) not in LOOP_MODES:
+                raise ValueError(f"step {i + 1}: unknown mode "
+                                 f"'{s.get('mode')}' (use one of: "
+                                 f"{', '.join(LOOP_MODES)})")
             try:
                 if int(s.get("repeat", 1)) < 1:
                     raise ValueError(f"step {i + 1}: repeat must be >= 1")
@@ -2729,7 +3168,7 @@ class IVVISweeperImproved:
                 fst = float(f.get('start', self.ent_field_start.get()))
                 fe = float(f.get('end', self.ent_field_end.get()))
                 fs = abs(float(f.get('step', self.ent_field_step.get())))
-                return len(arange_inclusive(fst, fe, fs))
+                return len(field_points(fst, fe, fs))
             gates = step.get('gates') or {}
             g1 = gates.get('g1') or {}
             g2 = gates.get('g2') or {}
@@ -2764,14 +3203,15 @@ class IVVISweeperImproved:
             for gi, key in ((1, 'g1'), (2, 'g2')):
                 g = gates.get(key) or {}
                 if 'end' in g:
-                    gate_txt.append(f"G{gi}: {g['start']}..{g['end']}"
+                    gate_txt.append(f"G{gi}: {g.get('start', '(GUI)')}..{g['end']}"
                                     + (f"/{g['step']}" if 'step' in g else ""))
                 elif 'target' in g or 'start' in g:
                     gate_txt.append(f"G{gi}: {g.get('target', g.get('start'))} V")
             f = s.get('field') or {}
-            field_txt = (f"{f['start']}..{f['end']}/{f['step']}"
+            field_txt = (f"{f.get('start', '(GUI)')}..{f.get('end', '(GUI)')}"
+                         + (f"/{f['step']}" if 'step' in f else "")
                          + (f" @{f['rate']} T/min" if 'rate' in f else "")
-                         if 'start' in f else "")
+                         if f else "")
             b = s.get('bias') or {}
             bias_txt = (f"{b.get('sp1', '?')}..{b.get('sp2', '?')}"
                         + (f"/{b['step']}" if 'step' in b else "")) if b else ""
@@ -2891,7 +3331,8 @@ class IVVISweeperImproved:
                          'sp2': float(self.ent_sp2.get()),
                          'step': abs(float(self.ent_step.get())),
                          'delay': float(self.ent_delay.get()),
-                         'compliance': float(self.ent_compliance.get())},
+                         'compliance': float(self.ent_compliance.get()),
+                         'nplc': float(self.ent_bias_nplc.get())},
                 'settle': float(self.ent_gate_settle.get()),
                 'loop_ramp_step': abs(float(self.ent_loop_ramp_step.get())),
                 'loop_ramp_delay': float(self.ent_loop_ramp_delay.get()),
@@ -2919,7 +3360,8 @@ class IVVISweeperImproved:
                 step['field'] = {'start': float(self.ent_field_start.get()),
                                  'end': float(self.ent_field_end.get()),
                                  'step': abs(float(self.ent_field_step.get())),
-                                 'rate': float(self.ent_field_rate.get())}
+                                 'rate': float(self.ent_field_rate.get()),
+                                 'settle': float(self.ent_field_settle.get())}
             else:
                 step['gates'] = gates
         except ValueError:
@@ -2984,13 +3426,26 @@ columns. Manual one-shot readings via "Read Field" / "Read Temp".
                  Magnet control tab)
 - "Return gates to 0 V after loop" and "Return field to 0 T after loop"
   are OPTIONS (checkboxes) — unchecked, everything is left where the
-  loop ended.
+  loop ended. The field returns to 0 T only when the loop completed:
+  after ABORT the magnet stays paused where it is.
 - The tab scrolls vertically (wheel) and horizontally (Shift+wheel).
 
 5. MAGNET CONTROL
 -----------------
 - Manual: sweep rate (T/min, clamped per range by the safety limits) and
-  target field. ABORT stops the ramp, field left where it is.
+  target field. ABORT pauses the magnet (SWEEP PAUSE), field left where
+  it is.
+- Field limits (B min / B max, default -7.5 / +7.5 T) are set in the same
+  Safety limits dialog: targets and field-loop points outside are refused.
+- Before every field ramp the persistent switch heater is checked. If it
+  is OFF it is switched ON and the program waits 10 min first — but only
+  when the supply output matches the magnet current (otherwise the ramp
+  is refused: switching the heater on with mismatched currents can quench
+  the magnet). ABORT during the wait leaves the heater ON, nothing ramped.
+- A ramp counts as done when the field holds at the target; the field-loop
+  "Settle (s)" time is waited after that, before each bias sweep. A ramp
+  that takes far longer than distance / rate pauses the magnet and stops
+  the run with an error.
 - Field loop: Start/End/Step/Rate for the loop; the loop radio here
   overrides the Sweep-setup loop mode.
 - "Safety limits..." reopens the per-range limits dialog anytime.
@@ -3047,7 +3502,17 @@ SAFETY NOTES
   dialog opens at every connect; 'Safety limits...' / 'Limits' reopens
   it). A ramp or sweep that would leave the limits is REFUSED before it
   starts — nothing is silently clamped or auto-driven.
-- Magnet ramps NEVER exceed the per-range safety limits (clamped + logged).
+- Magnet ramps NEVER exceed the per-range safety limits (clamped + logged);
+  the original rates are restored only once the magnet is confirmed
+  stopped. ABORT pauses the magnet.
+- The bias Compliance is the real source limit (current limit for IV,
+  voltage limit for VI) and must fit inside the bias Limits. Reaching it
+  does not stop the sweep: points past it are held at the limit (normal
+  compliance) and the whole sweep is saved.
+- While a sweep, sequence or ramp runs, the instrument and magnet buttons
+  (Connect, Out, Term, Reset, Configure, Measure Once, Read Field, Go to
+  target, Safety limits..., Scan, Refresh) are locked; ABORT stays
+  available.
 - Gate voltages always ramp slowly (ramp step/delay), never jump.
 - Closing the program or aborting does not switch outputs off or quench
   the field; it only stops the automation.
@@ -3093,10 +3558,10 @@ Step keys (all optional unless noted)
   prefix          text inserted into every file name (after IV_007 / VI_007)
   mode            none | gate1 | gate2 | dual | movement | field
   sweep_type      "iv" or "vi"
-  bias            { sp1, sp2, step, delay, compliance }
+  bias            { sp1, sp2, step, delay, compliance, nplc }
   gates           { g1, g2 } each { start, end, step, compliance, nplc,
                    target }  ("target" = held-gate voltage in single-gate loops)
-  field           { start, end, step, rate (T/min) }   mode "field"
+  field           { start, end, step, rate (T/min), settle (s) }  mode "field"
   settle, loop_ramp_step (mV), loop_ramp_delay, points (movement),
   dual_outer      "1" or "2"  (which gate is outer in dual 2D maps)
   doc_field, doc_temp, held_readback, record_gates ([1,2]),
@@ -3109,6 +3574,13 @@ There is no nested loop construct; expand it flat. A field step with
 start == end means "ramp the magnet to B, sweep bias there". Follow it
 with a gate-loop step and the gate sweep runs AT that field (the magnet
 holds its position). See example 1 below.
+
+Checking and GUI values
+-----------------------
+RUN SEQUENCE checks EVERY step before anything moves (field and gate
+limits included) and refuses to start if one is invalid. The GUI values
+used by steps are read at that moment: changing the GUI while the
+sequence runs does not affect later steps.
 
 Safety: every magnet ramp is clamped to the per-range safety limits
 (Safety limits... button, Magnet control tab); gate moves always ramp
@@ -3204,6 +3676,10 @@ slowly; ABORT stops the current sweep and the whole sequence.
                 v = step.get(key)
             else:
                 v = (step.get(key) or {}).get(sub)
+            if isinstance(v, (list, tuple)):
+                # e.g. record_gates [1, 2] -> "1,2" (the format parsed on OK;
+                # str([1, 2]) did not parse back and silently became [])
+                return ",".join(str(x) for x in v)
             return '' if v is None else str(v)
 
         def frow(parent, label, key, sub=None, width=9):
@@ -3245,7 +3721,8 @@ slowly; ABORT stops the current sweep and the whole sequence.
         brow = ttk.Frame(biasf)
         brow.pack(fill="x")
         for lbl, k in (("Sp1:", 'sp1'), ("Sp2:", 'sp2'), ("Step:", 'step'),
-                       ("Delay:", 'delay'), ("Compliance:", 'compliance')):
+                       ("Delay:", 'delay'), ("Compliance:", 'compliance'),
+                       ("NPLC:", 'nplc')):
             ttk.Label(brow, text=lbl).pack(side="left")
             ent = ttk.Entry(brow, width=9)
             ent.insert(0, get_val('bias', k))
@@ -3253,10 +3730,14 @@ slowly; ABORT stops the current sweep and the whole sequence.
             entries[('bias', k)] = ent
         sweep_type_row = ttk.Frame(biasf)
         sweep_type_row.pack(fill="x")
-        ttk.Label(sweep_type_row, text="Measurement:").pack(side="left")
-        st_cb = ttk.Combobox(sweep_type_row, values=["iv", "vi"], width=4,
+        # blank = inherit the GUI's IV/VI choice; "iv"/"vi" are always
+        # stored (before, "iv" was silently stored as 'inherit', so the step
+        # ran VI whenever the GUI was in VI mode)
+        ttk.Label(sweep_type_row,
+                  text="Measurement (blank = GUI):").pack(side="left")
+        st_cb = ttk.Combobox(sweep_type_row, values=["", "iv", "vi"], width=4,
                              state="readonly")
-        st_cb.set(str(step.get('sweep_type', 'iv')))
+        st_cb.set(str(step.get('sweep_type', '')))
         st_cb.pack(side="left", padx=3)
 
         # --- loop mode ---
@@ -3294,7 +3775,8 @@ slowly; ABORT stops the current sweep and the whole sequence.
         frow1 = ttk.Frame(fieldf)
         frow1.pack(fill="x")
         for lbl, k in (("Start (T):", 'start'), ("End (T):", 'end'),
-                       ("Step (T):", 'step'), ("Rate (T/min):", 'rate')):
+                       ("Step (T):", 'step'), ("Rate (T/min):", 'rate'),
+                       ("Settle (s):", 'settle')):
             ttk.Label(frow1, text=lbl).pack(side="left")
             ent = ttk.Entry(frow1, width=8)
             ent.insert(0, get_val('field', k))
@@ -3364,14 +3846,14 @@ slowly; ABORT stops the current sweep and the whole sequence.
                     new['seconds'] = secs
                     return new
                 bias = {}
-                for k in ('sp1', 'sp2', 'step', 'delay', 'compliance'):
+                for k in ('sp1', 'sp2', 'step', 'delay', 'compliance', 'nplc'):
                     v = read_float('bias', k)
                     if v is not None:
                         bias[k] = v
                 if bias:
                     new['bias'] = bias
                 new['mode'] = mode_var.get()
-                if st_cb.get() != 'iv':
+                if st_cb.get():
                     new['sweep_type'] = st_cb.get()
                 gates = {}
                 for key in ('g1', 'g2'):
@@ -3386,7 +3868,7 @@ slowly; ABORT stops the current sweep and the whole sequence.
                 if gates:
                     new['gates'] = gates
                 field = {}
-                for k in ('start', 'end', 'step', 'rate'):
+                for k in ('start', 'end', 'step', 'rate', 'settle'):
                     v = read_float('field', k)
                     if v is not None:
                         field[k] = v
@@ -3404,8 +3886,12 @@ slowly; ABORT stops the current sweep and the whole sequence.
                         new[k] = (cb.get() == 'on')
                 rg = entries[('record_gates', None)].get().strip()
                 if rg:
-                    new['record_gates'] = [int(x) for x in rg.split(',')
-                                           if x.strip().isdigit()]
+                    gates_rec = [int(x) for x in re.findall(r"\d+", rg)]
+                    if not gates_rec or any(g not in (1, 2) for g in gates_rec):
+                        status.config(text="Record gates: use 1, 2 or 1,2 "
+                                           "(or blank to inherit)")
+                        return None
+                    new['record_gates'] = gates_rec
                 sub = entries[('save_subdir', None)].get().strip()
                 if sub:
                     new['save_subdir'] = sub
@@ -3442,35 +3928,51 @@ slowly; ABORT stops the current sweep and the whole sequence.
             messagebox.showerror("Error", "Bias instrument not connected "
                                           "(must be Keithley 2450)")
             return
-        try:
-            self._collect_sweep_params()  # validate the GUI defaults early
-        except ValueError as e:
-            messagebox.showerror("Error", f"Fix the Sweep setup first ({e})")
-            return
+        # Build + validate EVERY step now, on the Tk thread: the worker must
+        # never read Tk widgets (not thread-safe), and a bad step 7 should
+        # be reported before the run starts, not hours into it. The GUI
+        # values are snapshotted here; editing the GUI during the run no
+        # longer changes later steps.
+        plan = []
+        for si, step in enumerate(self._sequence_steps):
+            name = str(step.get('name', f'step {si + 1}'))
+            stype = str(step.get('type', 'sweep'))
+            if stype == 'wait':
+                plan.append((step, None))
+                continue
+            try:
+                plan.append((step, self._collect_sweep_params(step)))
+            except ValueError as e:
+                messagebox.showerror(
+                    "Sequence not started",
+                    f"Step {si + 1} '{name}' is invalid:\n{e}")
+                return
         if not messagebox.askyesno(
                 "Run sequence",
                 f"Run {len(self._sequence_steps)} step(s)?\n"
                 "ABORT stops the current sweep and the whole sequence."):
             return
         self._seq_abort = False
+        self._in_sequence = True
         self.set_busy()
-        self.btn_seq_run.config(state="disabled")
         threading.Thread(target=self._run_sequence_thread,
-                         args=(list(self._sequence_steps),), daemon=True).start()
+                         args=(plan,), daemon=True).start()
 
-    def _run_sequence_thread(self, steps):
+    def _run_sequence_thread(self, plan):
         """Run every sequence step on this worker thread.
 
-        Each sweep step reuses _run_sweep_thread via _collect_sweep_params
-        (GUI values as defaults, step values as overrides), so every safety
-        feature (magnet rate clamping, slow gate ramps, compliances) applies
-        exactly as in a manual sweep. _run_sweep_thread CLEARS stop_event
-        during its return-to-zero ramps, so the sequence-level abort intent
-        is tracked separately in _seq_abort.
+        plan: [(step_dict, params)] built by run_sequence on the Tk thread;
+        params is None for wait steps. Each sweep step reuses
+        _run_sweep_thread, so every safety feature (magnet rate clamping,
+        field limits, slow gate ramps, compliances) applies exactly as in a
+        manual sweep. This thread never touches Tk widgets.
+        _run_sweep_thread CLEARS stop_event during its gate return-to-zero
+        ramps, so the sequence-level abort intent is tracked separately in
+        _seq_abort.
         """
         try:
-            n_steps = len(steps)
-            for si, step in enumerate(steps):
+            n_steps = len(plan)
+            for si, (step, step_params) in enumerate(plan):
                 if self._seq_abort or self.stop_event.is_set():
                     break
                 name = str(step.get('name', f'step {si + 1}'))
@@ -3490,14 +3992,9 @@ slowly; ABORT stops the current sweep and the whole sequence.
                     suffix = f" [{rep}/{reps}]" if reps > 1 else ""
                     self._progress(f"Sequence {si + 1}/{n_steps}{suffix}: {name}")
                     self.log(f"[Sequence {si + 1}/{n_steps}] '{name}'{suffix}")
-                    try:
-                        params = self._collect_sweep_params(step)
-                    except ValueError as e:
-                        self.log(f"Sequence step '{name}' invalid: {e} "
-                                 "— sequence stopped")
-                        self._progress(f"Error: {e}")
-                        return
-                    self._run_sweep_thread(params)
+                    # fresh copy per repeat: the sweep must not be able to
+                    # alter the plan for the next repeat
+                    self._run_sweep_thread(dict(step_params))
             if self._seq_abort or self.stop_event.is_set():
                 self.log("Sequence aborted")
                 self._progress("Sequence aborted")
@@ -3512,28 +4009,58 @@ slowly; ABORT stops the current sweep and the whole sequence.
                 "Sequence Error", err_msg))
         finally:
             self._seq_abort = False
+            self._in_sequence = False
             self.stop_event.clear()
-            self.root.after(0, lambda: self.btn_seq_run.config(state="normal"))
+            self.root.after(0, self.set_idle)
 
     def _run_single_bias_sweep(self, p):
-        """Configure + run one hysteresis sweep on the Keithley bias. Returns arrays."""
+        """Configure + run one hysteresis sweep on the Keithley bias. Returns arrays.
+
+        The GUI compliance is used both as the fixed measurement range (as
+        before) and as the real source limit (ILIM for IV, VLIM for VI).
+        Before, no limit was written, so after the *RST inside the driver
+        the 2450 ran at its reset-default limit, not the GUI value.
+
+        Reaching the limit does NOT stop the sweep (fail_abort=False): the
+        points past it are held at the limit, as in normal compliance, and
+        the full sweep is saved. With the driver's old default (abort) the
+        2450 would stop mid-sweep and the buffer read would fail.
+        """
+        creator = (self.bias_inst.create_hysteresis_voltage_sweep_config_list
+                   if p['sweep_type'] == "iv" else
+                   self.bias_inst.create_hysteresis_current_sweep_config_list)
+        if ('source_limit' not in inspect.signature(creator).parameters
+                or 'nplc' not in inspect.signature(creator).parameters
+                or 'fail_abort' not in inspect.signature(
+                    self.bias_inst.run_clist_sweep).parameters):
+            # never fall back silently to an unlimited / aborting sweep
+            raise RuntimeError(
+                "Instruments/keithley2450_with_add_ons.py is too old (no "
+                "'source_limit' / 'fail_abort' argument) — replace it with "
+                "the updated driver")
         if p['sweep_type'] == "iv":
-            self.log(f"Bias sweep: 0 -> {p['sp1']} mV -> {p['sp2']} mV -> 0")
+            self.log(f"Bias sweep: 0 -> {p['sp1']} mV -> {p['sp2']} mV -> 0 "
+                     f"(current limit {p['compliance']:g} A, NPLC {p['nplc']:g})")
             self.log("Step 1/3: configuring instrument (reset + clist)...")
             self.bias_inst.create_hysteresis_voltage_sweep_config_list(
                 Sp1=p['sp1'], Sp2=p['sp2'], step=p['step'],
-                curr_range=p['compliance'])
+                curr_range=p['compliance'], source_limit=p['compliance'],
+                nplc=p['nplc'])
             self.log("Step 2/3: running sweep + reading buffer (blocking)...")
-            output = self.bias_inst.run_clist_sweep(delay=p['delay'], sweep_type='voltage')
+            output = self.bias_inst.run_clist_sweep(delay=p['delay'], sweep_type='voltage',
+                                                    fail_abort=False)
             self.log("Sweep data received.")
         else:
-            self.log(f"Bias sweep: 0 -> {p['sp1']} A -> {p['sp2']} A -> 0")
+            self.log(f"Bias sweep: 0 -> {p['sp1']} A -> {p['sp2']} A -> 0 "
+                     f"(voltage limit {p['compliance']:g} V, NPLC {p['nplc']:g})")
             self.log("Step 1/3: configuring instrument (reset + clist)...")
             self.bias_inst.create_hysteresis_current_sweep_config_list(
                 Sp1=p['sp1'], Sp2=p['sp2'], step=p['step'],
-                volt_range=p['compliance'])
+                volt_range=p['compliance'], source_limit=p['compliance'],
+                nplc=p['nplc'])
             self.log("Step 2/3: running sweep + reading buffer (blocking)...")
-            output = self.bias_inst.run_clist_sweep(delay=p['delay'], sweep_type='current')
+            output = self.bias_inst.run_clist_sweep(delay=p['delay'], sweep_type='current',
+                                                    fail_abort=False)
             self.log("Sweep data received.")
 
         data = [float(x) for x in output.split(',')]
@@ -3590,6 +4117,11 @@ slowly; ABORT stops the current sweep and the whole sequence.
         if rate <= 0:
             messagebox.showerror("Error", "Field sweep rate must be > 0")
             return
+        err = check_field_value(target)
+        if err:
+            messagebox.showerror("Field limit", err)
+            self.log(err)
+            return
         self.saved_params.update({'mag_rate': str(rate),
                                   'mag_target': self.ent_mag_target.get()})
         self.btn_mag_go.config(state="disabled")
@@ -3602,7 +4134,7 @@ slowly; ABORT stops the current sweep and the whole sequence.
                     target, rate,
                     progress=lambda f: self._magnet_progress(f, target))
                 if self.stop_event.is_set():
-                    self.log("Field ramp aborted (field left where it was)")
+                    self.log("Field ramp aborted — magnet paused where it was")
                 elif ok:
                     self.log(f"Field ramp complete: B = {target:.4f} T")
                 else:
@@ -3615,11 +4147,7 @@ slowly; ABORT stops the current sweep and the whole sequence.
         threading.Thread(target=worker, daemon=True).start()
 
     def restore_after_field_ramp(self):
-        self.btn_mag_go.config(state="normal")
-        self.btn_abort.config(state="disabled")
-        self.btn_run.config(state="normal")
-        for ch in self.gates:
-            ch.btn_ramp.config(state="normal")
+        self.set_idle()
 
     def _ramp_gates_together(self, targets, step_v, delay, start_from=None):
         """Ramp Gate 1 and Gate 2 in lock-step (interleaved small steps).
@@ -3671,7 +4199,7 @@ slowly; ABORT stops the current sweep and the whole sequence.
                 self.log(f"Field loop: {len(seq)} bias sweeps, "
                          f"{seq[0]:.3f} T -> {seq[-1]:.3f} T at "
                          f"{p['field_rate']:g} T/min"
-                         + (" (programmed field recorded; manual readback skipped)"
+                         + (" (programmed and measured field recorded)"
                             if p.get('doc_field') else ""))
             elif gate_loop:
                 self.log(f"Gate loop mode '{mode}': {len(points)} bias sweeps")
@@ -3709,6 +4237,7 @@ slowly; ABORT stops the current sweep and the whole sequence.
                                                        p['loop_ramp_delay'])
                 if self.stop_event.is_set():
                     self.log("Aborted before first sweep")
+                    self._progress("Aborted")
                     return
 
             os.makedirs(p['save_dir'], exist_ok=True)
@@ -3724,11 +4253,12 @@ slowly; ABORT stops the current sweep and the whole sequence.
                         self.log(f"Sweeping field -> {pt:.3f} T ...")
                         self._progress(f"Sweep {i + 1}/{len(seq)}: "
                                        f"ramping to B = {pt:.3f} T")
-                        self.magnet.go_to_field(
+                        arrived = self.magnet.go_to_field(
                             pt, p.get('field_rate', 0.1),
                             progress=lambda f: self._magnet_progress(f, pt, i,
-                                                                     len(seq)))
-                        if self.stop_event.is_set():
+                                                                     len(seq)),
+                            settle=p.get('field_settle', 0.0))
+                        if not arrived or self.stop_event.is_set():
                             break
                 elif i > 0:
                     prev = points[i - 1] if i > 0 else None
@@ -3765,7 +4295,9 @@ slowly; ABORT stops the current sweep and the whole sequence.
                 # sweep is over, only when its own toggle is checked, and
                 # stored as extra columns like the gate voltages.
                 field_val, temp_vals = None, None
-                if p.get('doc_field') and mode != "field":
+                if p.get('doc_field'):
+                    # field mode: the MEASURED field, next to the programmed
+                    # one (before, field loops recorded only the programmed)
                     field_val = self._document_field()
                 if p.get('doc_temp'):
                     temp_vals = self._document_temperature()
@@ -3828,10 +4360,10 @@ slowly; ABORT stops the current sweep and the whole sequence.
                     gate_str += f"_G1_{vg1:.3f}V"
                 if vg2 is not None:
                     gate_str += f"_G2_{vg2:.3f}V"
-                if field_val is not None:
-                    gate_str += f"_B_{field_val:.3f}T"
                 if mode == "field":
-                    gate_str += f"_B_{pt:.3f}T"
+                    gate_str += f"_B_{pt:.3f}T"   # programmed loop field
+                elif field_val is not None:
+                    gate_str += f"_B_{field_val:.3f}T"
                 if temp_vals is not None:
                     # fourth temperature = probe temp: one tag for the file name
                     gate_str += f"_T_{temp_vals[3]:.2f}K"
@@ -3862,13 +4394,17 @@ slowly; ABORT stops the current sweep and the whole sequence.
                 # magnetic field + cryostat temperatures: one reading taken
                 # after the sweep finished (slow instruments), repeated on
                 # every row so each file is self-describing
-                if field_val is not None:
-                    header += ",field(T)"
-                    cols.append(np.full(x.size, field_val))
                 if mode == "field":
-                    # programmed loop field, one reading per point
+                    # programmed loop field, plus the measured one when
+                    # 'Record field each sweep' is ticked
                     header += ",field(T)"
                     cols.append(np.full(x.size, pt))
+                    if field_val is not None:
+                        header += ",field_measured(T)"
+                        cols.append(np.full(x.size, field_val))
+                elif field_val is not None:
+                    header += ",field(T)"
+                    cols.append(np.full(x.size, field_val))
                 if temp_vals is not None:
                     for col_name, v in zip(TEMP_COLUMNS, temp_vals):
                         header += f",{col_name}"
@@ -3889,12 +4425,18 @@ slowly; ABORT stops the current sweep and the whole sequence.
             # ONLY when the user checked the matching 'Return ... to 0' box
             # (gates: Sweep setup tab, field: Magnet control tab).
             # Single-sweep gate targets always stay (they are manual control).
+            # remember the abort NOW: the gate return-to-0 ramp below clears
+            # stop_event, which made an aborted run report "complete"
+            aborted = self.stop_event.is_set()
             if mode == "field":
-                if p.get('return_field'):
-                    # sweep the field back to zero at the loop's rate
-                    if not self.stop_event.is_set():
-                        self.log("Sweeping field back to 0 T ...")
-                    self.stop_event.clear()
+                if aborted:
+                    # ABORT pauses the magnet where it is (go_to_field sent
+                    # SWEEP PAUSE); 'Return field to 0 T' applies only when
+                    # the loop completed
+                    self.log("Field loop aborted — magnet paused where it "
+                             "was (no return to 0 T after ABORT)")
+                elif p.get('return_field'):
+                    self.log("Sweeping field back to 0 T ...")
                     self.magnet.go_to_field(
                         0.0, p.get('field_rate', 0.1),
                         progress=lambda f: self._magnet_progress(f, 0.0, 0, 1))
@@ -3903,8 +4445,9 @@ slowly; ABORT stops the current sweep and the whole sequence.
                              "(return-to-0 not selected)")
             elif gate_loop and involved:
                 if p.get('return_gates'):
-                    if not self.stop_event.is_set():
-                        self.log("Ramping gates back to 0 V ...")
+                    self.log("Ramping gates back to 0 V"
+                             + (" after abort" if aborted else "")
+                             + " (press ABORT again to stop the ramp) ...")
                     self.stop_event.clear()
                     if mode == "movement":
                         self._ramp_gates_together((0.0, 0.0), p['loop_ramp_step'],
@@ -3924,7 +4467,7 @@ slowly; ABORT stops the current sweep and the whole sequence.
                 self.log(f"Single sweep done — left {desc} "
                          "(use Ramp Gate to change)")
 
-            if self.stop_event.is_set():
+            if aborted or self.stop_event.is_set():
                 self.log("Sweep aborted")
                 self._progress("Aborted")
             else:
@@ -3939,10 +4482,11 @@ slowly; ABORT stops the current sweep and the whole sequence.
             err_msg = str(e)
             self.root.after(0, lambda: messagebox.showerror("Sweep Error", err_msg))
         finally:
-            self.root.after(0, lambda: self.btn_run.config(state="normal"))
-            self.root.after(0, lambda: self.btn_abort.config(state="disabled"))
-            for ch in self.gates:
-                self.root.after(0, lambda ch=ch: ch.btn_ramp.config(state="normal"))
+            # inside a sequence the sequence thread owns the busy state
+            # (restoring here disabled ABORT after the first sweep and let a
+            # second run start in parallel); it calls set_idle when done
+            if not self._in_sequence:
+                self.root.after(0, self.set_idle)
 
     # ==================== END-OF-SWEEP IV/VI PLOT ====================
 
@@ -4039,10 +4583,14 @@ slowly; ABORT stops the current sweep and the whole sequence.
                                 activebackground=COLORS["run_hover"])
         self.btn_abort.config(bg=COLORS["abort"],
                               activebackground=COLORS["abort_hover"])
-        # status chips repaint from their current instrument state
-        self.update_bias_status()
-        for ch in self.gates:
-            ch.update_status()
+        # status chips repaint from their current instrument state — but
+        # never while a run owns the instruments (that would query them
+        # from this thread in the middle of the worker's traffic; the chip
+        # colors are the same in both themes anyway)
+        if not self._busy:
+            self.update_bias_status()
+            for ch in self.gates:
+                ch.update_status()
 
     def toggle_theme(self):
         """Switch light/dark theme instantly; saved to instrument_overrides.json."""

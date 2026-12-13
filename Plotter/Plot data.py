@@ -520,6 +520,8 @@ class InteractivePlotter:
         # --- CONTROL PANE WIDTH (fit pane to natural content width once) ---
         self._control_pane_fitted = False
 
+        # Defaults of every Axes-window setting, for the 'Reset Axes' button
+        self._axes_defaults = self._snapshot_axes_settings()
         self.setup_ui()
 
         # Size the left pane after the widgets are laid out
@@ -1317,6 +1319,81 @@ class InteractivePlotter:
             return self._Y2_TYPES[2]
         return self._Y2_TYPES[1] if self.enable_secondary_y.get() else self._Y2_TYPES[0]
 
+    # Every setting shown in the Axes window (tk variables, then colors).
+    # The axis-break fields are cleared by reset_ranges().
+    _AXES_RESET_VARS = [
+        "enable_secondary_x", "enable_secondary_y",
+        "v_sec_x_forward", "v_sec_x_inverse", "v_sec_y_forward", "v_sec_y_inverse",
+        "v_x_div", "v_y_div", "v_x2_div", "v_y2_div", "v_z_div",
+        "v_x_min", "v_x_max", "v_y_min", "v_y_max", "v_x2_min", "v_x2_max",
+        "v_y2_min", "v_y2_max", "v_z_min", "v_z_max",
+        "x_log", "y_log", "z_log",
+        "v_xlabel", "v_ylabel", "v_x2label", "v_y2label", "v_zlabel",
+        "v_xlabel_size", "v_ylabel_size", "v_x2label_size", "v_y2label_size", "v_zlabel_size",
+        "v_x_pad", "v_y_pad", "v_z_pad",
+        "xlabel_x", "xlabel_y", "ylabel_x", "ylabel_y", "x2label_x", "x2label_y",
+        "y2label_x", "y2label_y", "zlabel_x", "zlabel_y",
+        "xlabel_rotation", "ylabel_rotation", "x2label_rotation", "y2label_rotation", "zlabel_rotation",
+        "v_x_maj", "v_y1_maj", "v_x2_maj", "v_y2_maj", "v_z_maj",
+        "v_x_min_div", "v_y1_min_div", "v_x2_min_div", "v_y2_min_div", "v_z_min_div",
+        "v_x_dec", "v_y_dec", "v_x2_dec", "v_y2_dec", "v_z_dec",
+        "v_x_not", "v_y_not", "v_x2_not", "v_y2_not", "v_z_not",
+        "v_xtick_size", "v_ytick_size", "v_sec_x_tick_size", "v_y2tick_size", "v_ztick_size",
+        "v_x_tick_pad", "v_y1_pad", "v_x2_tick_pad", "v_y2_pad", "v_z_tick_pad",
+        "v_tick_dir_x", "v_tick_dir_y", "v_tick_dir_x2", "v_tick_dir_y2", "v_tick_dir_z",
+        "v_minor_tick_dir_x", "v_minor_tick_dir_y", "v_minor_tick_dir_x2",
+        "v_minor_tick_dir_y2", "v_minor_tick_dir_z",
+        "v_x_tick_bottom", "v_x_tick_top", "v_y_tick_left", "v_y_tick_right",
+        "v_l_size", "v_major_tick_length", "v_minor_tick_length",
+        "use_custom_label_positions", "use_custom_rotation", "v_y_broken_offset",
+    ]
+    _AXES_RESET_COLORS = [
+        "xlabel_color", "ylabel_color", "x2label_color", "y2label_color", "zlabel_color",
+        "xtick_color", "ytick_color", "x2tick_color", "y2tick_color", "z_tick_color",
+    ]
+
+    def _snapshot_axes_settings(self):
+        snap = {}
+        for n in self._AXES_RESET_VARS:
+            v = getattr(self, n, None)
+            if isinstance(v, tk.Variable):
+                snap[n] = v.get()
+        for n in self._AXES_RESET_COLORS:
+            if hasattr(self, n):
+                snap[n] = getattr(self, n)
+        return snap
+
+    def reset_axes_settings(self, dialog=None):
+        """'Reset Axes' button: every setting in the Axes window back to its
+        default (labels, ranges, ticks, notation, colors, X2/Y2 type...).
+        The plot type, the data and the per-file divides are kept."""
+        if not messagebox.askyesno(
+                "Reset Axes",
+                "Reset every setting in the Axes window to its default?\n\n"
+                "This includes axis labels, ranges, breaks, log scales, ticks, notation, "
+                "colors and the X2 / Y2 formula axes.\n"
+                "The plot type, your data and the per-file divides are kept.",
+                parent=dialog or self.root):
+            return
+        for n, val in getattr(self, "_axes_defaults", {}).items():
+            v = getattr(self, n, None)
+            if isinstance(v, tk.Variable):
+                v.set(val)
+            elif n in self._AXES_RESET_COLORS:
+                setattr(self, n, val)
+        # clears the axis breaks + remembered zoom, and redraws the plot
+        self.reset_ranges()
+        # reopen the window so the color buttons and the X2/Y2 selectors
+        # show the reset values too
+        if dialog is not None and dialog.winfo_exists():
+            geom = dialog.geometry()
+            dialog.destroy()
+            new_d = self.open_axes_dialog()
+            try:
+                new_d.geometry(geom)
+            except Exception:
+                pass
+
     def open_axes_dialog(self):
         """All axis settings in one place: a grid with one column per axis
         (X bottom, Y left, X2 top, Y2 right, Z color bar)."""
@@ -1592,6 +1669,9 @@ class InteractivePlotter:
             side='left', expand=True, fill='x', padx=2)
         ttk.Button(btn_container, text="Reset Ranges", command=self.reset_ranges, width=btn_width).pack(
             side='left', expand=True, fill='x', padx=2)
+        ttk.Button(btn_container, text="Reset Axes", command=lambda: self.reset_axes_settings(d),
+                   width=btn_width).pack(side='left', expand=True, fill='x', padx=2)
+        return d
 
     # ------------------------------------------------------------------
     # FIGURE & LEGEND WINDOW: everything that is not an axis
