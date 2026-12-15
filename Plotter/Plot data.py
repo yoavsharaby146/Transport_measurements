@@ -515,6 +515,7 @@ class InteractivePlotter:
         self._view_saved = None    # same layout, or None = autoscale/fields
         self._view_fields = None   # (x_min, x_max, y_min, y_max, y2_..., x2_...)
         self._view_axes = []       # axes_list the snapshots came from
+        self._view_data = None     # what was plotted (files/columns/divides)
         self._view_ptype = None    # plot type the snapshots belong to
 
         # --- CONTROL PANE WIDTH (fit pane to natural content width once) ---
@@ -3461,6 +3462,37 @@ class InteractivePlotter:
                                        self.v_y2_min, self.v_y2_max,
                                        self.v_x2_min, self.v_x2_max))
 
+    def _view_data_signature(self):
+        """Snapshot of WHAT is plotted: files, columns, divides, log scales.
+
+        A remembered toolbar zoom belongs to the data it was made on. When a
+        different file or column is shown, the old zoom would hide the new
+        data (it needed 'Reset Ranges' every time), so the zoom is dropped
+        and the axes autoscale to the new data. Style changes, legend clicks
+        etc. leave this unchanged, so the zoom survives those redraws.
+        """
+        try:
+            def lb(listbox):
+                return tuple(listbox.get(i) for i in listbox.curselection())
+            sig = [
+                lb(self.dataset_listbox), lb(self.y_listbox),
+                self.x_combo.get(), self.y1_combo.get(), self.y2_combo.get(), self.z_combo.get(),
+                self.axis_ref_combo.get(), self.merge_cols_var.get(),
+                self.v_x_div.get(), self.v_y_div.get(), self.v_x2_div.get(),
+                self.v_y2_div.get(), self.v_z_div.get(),
+                self.x_log.get(), self.y_log.get(), self.z_log.get(),
+                repr(sorted((str(k), sorted(v.items())) for k, v in self.file_divs.items())),
+            ]
+            for n in getattr(self, "_SESSION_DUAL_X_COMBOS", []):
+                if hasattr(self, n):
+                    sig.append(getattr(self, n).get())
+            for n in getattr(self, "_SESSION_DUAL_X_FILES", []):
+                if hasattr(self, n):
+                    sig.append(lb(getattr(self, n)))
+            return tuple(sig)
+        except Exception:
+            return None
+
     def _do_update_plot(self):
         self._replot_after_id = None
         sel_ds = self.get_selected_datasets()
@@ -3506,7 +3538,10 @@ class InteractivePlotter:
             _fields_now = self._view_range_fields()
             if (getattr(self, '_view_ptype', None) != self.plot_type.get()
                     or len(_cur) != len(getattr(self, '_view_end', None) or [])
-                    or _fields_now != getattr(self, '_view_fields', None)):
+                    or _fields_now != getattr(self, '_view_fields', None)
+                    # a different file / column / divide is shown: the old
+                    # zoom doesn't fit the new data -> autoscale to it
+                    or self._view_data_signature() != getattr(self, '_view_data', None)):
                 self._view_saved = None
             elif _cur != self._view_end:
                 self._view_saved = _cur
@@ -5170,6 +5205,7 @@ class InteractivePlotter:
                               for a in axes_list]
             self._view_ptype = ptype
             self._view_fields = self._view_range_fields()
+            self._view_data = self._view_data_signature()
 
             # --- RE-SEED THE TOOLBAR NAV STACK (Home / Back buttons) ---
             # fig.clear() orphans the previous axes; the toolbar's nav stack
