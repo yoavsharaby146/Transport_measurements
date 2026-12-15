@@ -311,6 +311,42 @@ def save_safety_limits(limits):
         json.dump(data, f, indent=2)
 
 
+# ---- sweep sets: several bias sweeps at every gate point -----------------
+# One set = the bias settings of one sweep. Keys (all but label/sweep_type
+# are numbers in the GUI's units: mV for IV, A for VI; compliance A for IV,
+# V for VI; delay s):
+BIAS_SET_KEYS = ('label', 'sweep_type', 'sp1', 'sp2', 'step', 'delay',
+                 'compliance', 'nplc')
+
+
+def load_bias_sets():
+    """The GUI's sweep sets saved in instrument_overrides.json ([] if none)."""
+    try:
+        with open(_theme_overrides_path(), "r", encoding="utf-8") as f:
+            sets = json.load(f).get("bias_sets") or []
+        return [dict(s) for s in sets if isinstance(s, dict)]
+    except Exception:
+        return []
+
+
+def save_bias_sets(sets):
+    """Merge the GUI's sweep sets into instrument_overrides.json."""
+    data = {}
+    try:
+        with open(_theme_overrides_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    data["bias_sets"] = [dict(s) for s in sets]
+    with open(_theme_overrides_path(), "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+def clean_label(text):
+    """Set label / prefix text safe for a Windows file name."""
+    return re.sub(r'[<>:"/\\|?*]', '', str(text)).strip()
+
+
 def check_gate_voltage(gi, v):
     """None when v (V) is inside Gate gi's limits, else an error message."""
     lim = load_safety_limits()[f'gate{gi}']
@@ -1829,6 +1865,10 @@ class IVVISweeperImproved:
                 f'g{i}_target': "0", f'g{i}_step': "10", f'g{i}_delay': "0.05",
             })
 
+        # sweep sets of the "Sweeps per point" box (kept in
+        # instrument_overrides.json, so they survive a restart)
+        self._bias_sets = load_bias_sets()
+
         self._tab_canvases = []  # tk canvases need manual recolor on theme switch
         self._build_ui()
         self.refresh_instruments()
@@ -1979,6 +2019,59 @@ class IVVISweeperImproved:
         self.ent_bias_nplc = ttk.Entry(cfgf, width=13)
         self.ent_bias_nplc.insert(0, self.saved_params['bias_nplc'])
         self.ent_bias_nplc.grid(row=2, column=4, padx=5, sticky="ew")
+
+        # === 4b. SWEEP SETS (several bias sweeps at every point) ===
+        setf = ttk.LabelFrame(sweep_setup, text="Sweeps per point", padding=7)
+        setf.pack(fill="x", pady=5)
+        srow0 = ttk.Frame(setf)
+        srow0.pack(fill="x")
+        self.use_sets_var = tk.BooleanVar(value=False)
+        self.chk_use_sets = ttk.Checkbutton(
+            srow0, text="Run these sweep sets at every point "
+                        "(instead of the single bias sweep above)",
+            variable=self.use_sets_var,
+            command=self._update_loop_points_label)
+        self.chk_use_sets.pack(side="left")
+        setsf = ttk.Frame(setf)
+        setsf.pack(fill="x", pady=(4, 0))
+        scols = ("idx", "label", "type", "sp1", "sp2", "step", "delay",
+                 "compliance", "nplc")
+        self.sets_tree = ttk.Treeview(setsf, columns=scols, show="headings",
+                                      height=4, selectmode="browse")
+        sheads = {"idx": "#", "label": "Label", "type": "Type", "sp1": "Sp1",
+                  "sp2": "Sp2", "step": "Step", "delay": "Delay (s)",
+                  "compliance": "Compliance", "nplc": "NPLC"}
+        swidths = {"idx": 28, "label": 90, "type": 40, "sp1": 70, "sp2": 70,
+                   "step": 60, "delay": 72, "compliance": 84, "nplc": 48}
+        for c in scols:
+            self.sets_tree.heading(c, text=sheads[c])
+            self.sets_tree.column(c, width=swidths[c], anchor="w",
+                                  stretch=(c == "label"))
+        self.sets_tree.pack(fill="x")
+        self.sets_tree.bind("<Double-1>", lambda e: self.sets_edit())
+        srow1 = ttk.Frame(setf)
+        srow1.pack(fill="x", pady=(4, 0))
+        ttk.Button(srow1, text="Add current settings",
+                   command=self.sets_add_current).pack(side="left")
+        ttk.Button(srow1, text="Edit...",
+                   command=self.sets_edit).pack(side="left", padx=4)
+        ttk.Button(srow1, text="Remove",
+                   command=self.sets_remove).pack(side="left")
+        ttk.Button(srow1, text="Up",
+                   command=lambda: self.sets_move(-1)).pack(side="left", padx=(12, 0))
+        ttk.Button(srow1, text="Down",
+                   command=lambda: self.sets_move(1)).pack(side="left", padx=4)
+        srow2 = ttk.Frame(setf)
+        srow2.pack(fill="x", pady=(4, 0))
+        ttk.Label(srow2, text="Wait between sets (s):").pack(side="left")
+        self.ent_set_wait = ttk.Entry(srow2, width=6)
+        self.ent_set_wait.insert(0, self.saved_params.get('set_wait', "0"))
+        self.ent_set_wait.pack(side="left", padx=3)
+        ttk.Label(srow2, text="Units as in the bias box for each set's type "
+                              "(IV: mV / A, VI: A / V). The label goes into "
+                              "the file name.",
+                  style="Muted.TLabel").pack(side="left", padx=(12, 0))
+        self._fill_sets_tree()
 
         # === 5. GATE LOOP CONFIG ===
         loop = ttk.LabelFrame(sweep_setup, text="Gate sweep / mapping", padding=7)
@@ -2332,7 +2425,8 @@ class IVVISweeperImproved:
                            "(missing keys = GUI values). Keys: name, type "
                            "(sweep/wait), repeat, save_subdir, prefix, mode, "
                            "sweep_type,\n"
-                           "bias {sp1,sp2,step,delay,compliance,nplc}, gates {g1/g2 "
+                           "bias {sp1,sp2,step,delay,compliance,nplc}, bias_sets [..], "
+                           "set_wait, gates {g1/g2 "
                            "{start,end,step,compliance,nplc,target}}, field "
                            "{start,end,step,rate}, settle, loop_ramp_step (mV),\n"
                            "loop_ramp_delay, points (movement), dual_outer, "
@@ -2558,8 +2652,22 @@ class IVVISweeperImproved:
                      + ", ".join(f"Gate {gi}" for gi in missing) + " to be connected")
         self._update_loop_points_label()
 
+    def _gui_sets_active(self):
+        """True when the GUI's sweep sets replace the single bias sweep."""
+        return bool(getattr(self, 'use_sets_var', None) is not None
+                    and self.use_sets_var.get() and self._bias_sets)
+
     def _update_loop_points_label(self):
+        if not hasattr(self, 'lbl_loop_points'):
+            return  # called while the UI is still being built
         mode = self.loop_mode_var.get()
+        k = len(self._bias_sets) if self._gui_sets_active() else 1
+
+        def sweeps(n):
+            if k == 1:
+                return f"{n} bias sweep" + ("" if n == 1 else "s")
+            return f"{n} point" + ("" if n == 1 else "s") + \
+                   f" x {k} sets = {n * k} bias sweeps"
         try:
             if mode in ("gate1", "dual"):
                 n1 = len(arange_inclusive(float(self.ent_g1_start.get()),
@@ -2570,28 +2678,244 @@ class IVVISweeperImproved:
                                           float(self.ent_g2_end.get()),
                                           abs(float(self.ent_g2_loop_step.get()))))
             if mode == "none":
-                text = "1 bias sweep"
+                text = sweeps(1)
             elif mode == "gate1":
-                text = f"{n1} bias sweeps"
+                text = sweeps(n1)
             elif mode == "gate2":
-                text = f"{n2} bias sweeps"
+                text = sweeps(n2)
             elif mode == "dual":
                 outer = "G1" if self.dual_outer_var.get() == "1" else "G2"
                 inner = "G2" if outer == "G1" else "G1"
-                text = f"{n1} x {n2} = {n1 * n2} bias sweeps ({outer} outer, {inner} inner)"
+                text = (f"{n1} x {n2} map: {sweeps(n1 * n2)} "
+                        f"({outer} outer, {inner} inner)")
             elif mode == "field":
                 nf = len(field_points(float(self.ent_field_start.get()),
                                       float(self.ent_field_end.get()),
                                       abs(float(self.ent_field_step.get()))))
-                text = f"{nf} bias sweeps (field loop)"
+                text = f"{sweeps(nf)} (field loop)"
             else:  # movement: one common point count for both gates
                 n = int(float(self.ent_loop_points.get()))
-                text = f"{n} bias sweeps (both gates move together)"
+                text = f"{sweeps(n)} (both gates move together)"
         except ValueError:
             text = "---"
         self.lbl_loop_points.config(text=text)
         if hasattr(self, 'lbl_field_points'):
             self.lbl_field_points.config(text=text)
+
+    # ==================== SWEEP SETS (GUI box) ====================
+
+    def _fill_sets_tree(self):
+        self.sets_tree.delete(*self.sets_tree.get_children())
+        for i, s in enumerate(self._bias_sets):
+            self.sets_tree.insert("", "end", values=(
+                i + 1, s.get('label', ''), str(s.get('sweep_type', '')).upper(),
+                *(f"{s[k]:g}" if isinstance(s.get(k), (int, float)) else
+                  str(s.get(k, '')) for k in ('sp1', 'sp2', 'step', 'delay',
+                                               'compliance', 'nplc'))))
+        self._update_loop_points_label()
+
+    def _sets_changed(self, select=None):
+        try:
+            save_bias_sets(self._bias_sets)
+        except Exception as e:
+            self.log(f"Could not save the sweep sets: {e}")
+        self._fill_sets_tree()
+        if select is not None and 0 <= select < len(self._bias_sets):
+            item = self.sets_tree.get_children()[select]
+            self.sets_tree.selection_set(item)
+
+    def _sets_selected(self):
+        sel = self.sets_tree.selection()
+        return self.sets_tree.index(sel[0]) if sel else None
+
+    def sets_add_current(self):
+        """New sweep set = the bias box's current values (+ a label)."""
+        try:
+            new = {'label': f"set{len(self._bias_sets) + 1}",
+                   'sweep_type': self.sweep_type_var.get(),
+                   'sp1': float(self.ent_sp1.get()),
+                   'sp2': float(self.ent_sp2.get()),
+                   'step': abs(float(self.ent_step.get())),
+                   'delay': float(self.ent_delay.get()),
+                   'compliance': float(self.ent_compliance.get()),
+                   'nplc': float(self.ent_bias_nplc.get())}
+        except ValueError:
+            messagebox.showerror("Error", "The bias sweep values are not all "
+                                          "valid numbers")
+            return
+        res = self._bias_set_dialog(new, title="New sweep set")
+        if res is None:
+            return
+        self._bias_sets.append(res)
+        self._sets_changed(select=len(self._bias_sets) - 1)
+
+    def sets_edit(self):
+        i = self._sets_selected()
+        if i is None:
+            messagebox.showerror("Error", "Select a sweep set first")
+            return
+        res = self._bias_set_dialog(self._bias_sets[i], title="Edit sweep set")
+        if res is None:
+            return
+        self._bias_sets[i] = res
+        self._sets_changed(select=i)
+
+    def sets_remove(self):
+        i = self._sets_selected()
+        if i is None:
+            messagebox.showerror("Error", "Select a sweep set first")
+            return
+        del self._bias_sets[i]
+        self._sets_changed(select=min(i, len(self._bias_sets) - 1))
+
+    def sets_move(self, d):
+        i = self._sets_selected()
+        if i is None:
+            return
+        j = i + d
+        if not 0 <= j < len(self._bias_sets):
+            return
+        self._bias_sets[i], self._bias_sets[j] = \
+            self._bias_sets[j], self._bias_sets[i]
+        self._sets_changed(select=j)
+
+    def _bias_set_dialog(self, bset, title="Sweep set"):
+        """Modal editor for ONE sweep set. Returns the set or None.
+
+        Only checks that the fields are numbers; the safety limits are
+        checked when a run starts (like every other sweep setting)."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title(title)
+        dlg.configure(bg=COLORS["background"])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Label:").grid(row=0, column=0, sticky="e", pady=2)
+        ent_label = ttk.Entry(frm, width=16)
+        ent_label.insert(0, str(bset.get('label', '')))
+        ent_label.grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Label(frm, text="Type:").grid(row=0, column=2, sticky="e")
+        type_cb = ttk.Combobox(frm, values=["iv", "vi"], width=4,
+                               state="readonly")
+        type_cb.set(str(bset.get('sweep_type', 'iv')))
+        type_cb.grid(row=0, column=3, sticky="w", padx=4)
+        units = {}
+        ents = {}
+        for r, (lbl, k) in enumerate((("Sp1:", 'sp1'), ("Sp2:", 'sp2'),
+                                      ("Step:", 'step'), ("Delay (s):", 'delay'),
+                                      ("Compliance:", 'compliance'),
+                                      ("NPLC:", 'nplc')), start=1):
+            ttk.Label(frm, text=lbl).grid(row=r, column=0, sticky="e", pady=2)
+            e = ttk.Entry(frm, width=12)
+            v = bset.get(k, '')
+            e.insert(0, f"{v:g}" if isinstance(v, (int, float)) else str(v))
+            e.grid(row=r, column=1, sticky="w", padx=4)
+            ents[k] = e
+            u = ttk.Label(frm, text="")
+            u.grid(row=r, column=2, columnspan=2, sticky="w")
+            units[k] = u
+
+        def show_units(*_):
+            iv = type_cb.get() == "iv"
+            for k in ('sp1', 'sp2', 'step'):
+                units[k].config(text="mV" if iv else "A")
+            units['compliance'].config(text="A (current limit)" if iv
+                                       else "V (voltage limit)")
+        type_cb.bind("<<ComboboxSelected>>", show_units)
+        show_units()
+        status = ttk.Label(frm, text="", foreground=COLORS["abort"])
+        status.grid(row=8, column=0, columnspan=4, sticky="w")
+        result = {}
+
+        def on_ok():
+            out = {'label': clean_label(ent_label.get()),
+                   'sweep_type': type_cb.get()}
+            try:
+                for k, e in ents.items():
+                    out[k] = float(e.get())
+            except ValueError:
+                status.config(text="All fields must be numbers")
+                return
+            out['step'] = abs(out['step'])
+            result.update(out)
+            dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=9, column=0, columnspan=4, sticky="e", pady=(8, 0))
+        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(
+            side="right", padx=4)
+        ttk.Button(btns, text="OK", command=on_ok).pack(side="right")
+        dlg.wait_window()
+        return result or None
+
+    @staticmethod
+    def _resolve_bias_set(s, base, i):
+        """One sweep set -> a complete, checked set of bias settings.
+
+        Missing keys come from `base` (the step's bias settings, or the
+        GUI's). Sp1/Sp2/Step/Compliance are inherited only when the set has
+        the same measurement type as the base: IV and VI use different
+        units, so a set of the other type must give them itself."""
+        if not isinstance(s, dict):
+            raise ValueError(f"sweep set {i + 1} is not an object "
+                             "(use {\"label\": ..., \"sp1\": ..., ...})")
+        label = clean_label(s.get('label', ''))
+        where = f"sweep set {i + 1}" + (f" '{label}'" if label else "")
+        unknown = [k for k in s if k not in BIAS_SET_KEYS]
+        if unknown:
+            raise ValueError(f"{where}: unknown key '{unknown[0]}' (allowed: "
+                             + ", ".join(BIAS_SET_KEYS) + ")")
+        st = str(s.get('sweep_type', base['sweep_type'])).lower()
+        if st not in ("iv", "vi"):
+            raise ValueError(f"{where}: sweep_type must be iv or vi")
+        out = {'label': label, 'sweep_type': st}
+        try:
+            for k in ('sp1', 'sp2', 'step', 'compliance'):
+                if k in s:
+                    out[k] = float(s[k])
+                elif st == base['sweep_type']:
+                    out[k] = base[k]
+                else:
+                    raise ValueError(
+                        f"{where} is {st.upper()} but the base setting is "
+                        f"{base['sweep_type'].upper()}: give '{k}' in the set "
+                        "(IV and VI use different units)")
+            for k in ('delay', 'nplc'):
+                out[k] = float(s[k]) if k in s else base[k]
+        except (TypeError, ValueError) as e:
+            if "IV and VI" in str(e):
+                raise
+            raise ValueError(f"{where}: values must be numbers")
+        out['step'] = abs(out['step'])
+        IVVISweeperImproved._check_bias_settings(out, where)
+        return out
+
+    @staticmethod
+    def _check_bias_settings(b, where=""):
+        """Safety + sanity checks of one complete set of bias settings."""
+        pre = f"{where}: " if where else ""
+        if b['sweep_type'] not in ("iv", "vi"):
+            raise ValueError(f"{pre}Unknown sweep_type '{b['sweep_type']}' "
+                             "(use iv or vi)")
+        if not b['step'] > 0:
+            raise ValueError(f"{pre}Bias step must be > 0")
+        if b['delay'] < 0:
+            raise ValueError(f"{pre}Bias delay must be >= 0")
+        if not 0.01 <= b['nplc'] <= 10:
+            raise ValueError(f"{pre}Bias NPLC must be between 0.01 and 10 "
+                             f"(got {b['nplc']:g})")
+        # SAFETY: bias setpoints must be inside the saved limits (the sweep
+        # also passes through 0, which the limits always contain)
+        for v, lbl in ((b['sp1'], 'Sp1'), (b['sp2'], 'Sp2')):
+            err = check_bias_level(v, b['sweep_type'])
+            if err:
+                raise ValueError(f"{pre}{lbl}: {err}")
+        # SAFETY: the compliance is the real source limit (ILIM / VLIM), so
+        # it must fit inside the saved bias limits too
+        err = check_bias_compliance(b['compliance'], b['sweep_type'])
+        if err:
+            raise ValueError(pre + err)
 
     def _update_ui_labels(self):
         st = self.sweep_type_var.get()
@@ -2869,8 +3193,7 @@ class IVVISweeperImproved:
             save_dir = os.path.join(save_dir, subdir)
         # optional file-name prefix (sequence override wins); characters
         # Windows forbids in file names are dropped
-        prefix = re.sub(r'[<>:"/\\|?*]', '',
-                        str(ov.get('prefix', self.ent_prefix.get())).strip())
+        prefix = clean_label(ov.get('prefix', self.ent_prefix.get()))
         if not save_dir:
             raise ValueError("Please select a save directory")
 
@@ -2879,25 +3202,34 @@ class IVVISweeperImproved:
         if mode not in LOOP_MODES:
             raise ValueError(f"Unknown loop mode '{mode}' "
                              f"(use one of: {', '.join(LOOP_MODES)})")
-        if sweep_type not in ("iv", "vi"):
-            raise ValueError(f"Unknown sweep_type '{sweep_type}' (use iv or vi)")
-        if not step > 0:
-            raise ValueError("Bias step must be > 0")
-        if delay < 0:
-            raise ValueError("Bias delay must be >= 0")
-        if not 0.01 <= nplc <= 10:
-            raise ValueError(f"Bias NPLC must be between 0.01 and 10 (got {nplc:g})")
-        # SAFETY: bias setpoints must be inside the saved limits (the sweep
-        # also passes through 0, which the limits always contain)
-        for v, lbl in ((sp1, 'Sp1'), (sp2, 'Sp2')):
-            err = check_bias_level(v, sweep_type)
-            if err:
-                raise ValueError(f"{lbl}: {err}")
-        # SAFETY: the compliance is the real source limit now (ILIM / VLIM),
-        # so it must fit inside the saved bias limits too
-        err = check_bias_compliance(compliance, sweep_type)
-        if err:
-            raise ValueError(err)
+        base = {'label': '', 'sweep_type': sweep_type, 'sp1': sp1,
+                'sp2': sp2, 'step': step, 'delay': delay,
+                'compliance': compliance, 'nplc': nplc}
+
+        # Sweep sets: several bias sweeps at every point. A step's
+        # "bias_sets" wins ([] = force the single sweep); without it, the
+        # GUI's sets are used when their box is ticked. Every set is
+        # checked against the limits here, before anything moves.
+        if 'bias_sets' in ov:
+            raw_sets = ov['bias_sets']
+            if not isinstance(raw_sets, list):
+                raise ValueError("bias_sets must be a list of sweep sets")
+        elif self._gui_sets_active():
+            raw_sets = self._bias_sets
+        else:
+            raw_sets = []
+        if raw_sets:
+            bias_sets = [self._resolve_bias_set(s, base, i)
+                         for i, s in enumerate(raw_sets)]
+        else:
+            self._check_bias_settings(base)
+            bias_sets = [dict(base)]
+        try:
+            set_wait = float(pick(ov, 'set_wait', self.ent_set_wait))
+        except ValueError:
+            raise ValueError("Wait between sets must be a number")
+        if set_wait < 0:
+            raise ValueError("Wait between sets must be >= 0")
         # plain-sweep mode: gates are NEVER driven by the sweep (control them
         # manually via section 2). The checkboxes only choose which gate
         # voltages get documented as columns in the file.
@@ -3075,12 +3407,17 @@ class IVVISweeperImproved:
         self.saved_params['save_dir'] = self.ent_dir.get()
         self.saved_params['bias_nplc'] = self.ent_bias_nplc.get()
         self.saved_params['file_prefix'] = prefix
+        self.saved_params['set_wait'] = self.ent_set_wait.get()
 
+        first = bias_sets[0]
         params = {
-            'sp1': sp1, 'sp2': sp2, 'step': step, 'delay': delay,
-            'compliance': compliance, 'nplc': nplc,
+            # top-level bias keys = the first set (each sweep uses its own
+            # set's values, merged in by _run_sweep_thread)
+            'sp1': first['sp1'], 'sp2': first['sp2'], 'step': first['step'],
+            'delay': first['delay'], 'compliance': first['compliance'],
+            'nplc': first['nplc'], 'sweep_type': first['sweep_type'],
+            'bias_sets': bias_sets, 'set_wait': set_wait,
             'save_dir': save_dir, 'prefix': prefix,
-            'sweep_type': sweep_type,
             'mode': mode, 'points': points, 'settle': settle,
             'loop_ramp_step': ramp_step, 'loop_ramp_delay': ramp_delay,
             'doc_field': flag('doc_field', self.doc_field_var),
@@ -3159,6 +3496,17 @@ class IVVISweeperImproved:
 
     def _estimate_seq_sweeps(self, step):
         """Bias sweeps one step will produce (None when not computable)."""
+        n = self._estimate_seq_points(step)
+        if n is None:
+            return None
+        if 'bias_sets' in step:
+            k = len(step['bias_sets']) if isinstance(step['bias_sets'], list) else 1
+        else:
+            k = len(self._bias_sets) if self._gui_sets_active() else 1
+        return n * max(1, k)
+
+    def _estimate_seq_points(self, step):
+        """Gate points of one step (None when not computable)."""
         mode = str(step.get('mode', self.loop_mode_var.get()))
         try:
             if mode == "none":
@@ -3215,6 +3563,8 @@ class IVVISweeperImproved:
             b = s.get('bias') or {}
             bias_txt = (f"{b.get('sp1', '?')}..{b.get('sp2', '?')}"
                         + (f"/{b['step']}" if 'step' in b else "")) if b else ""
+            if isinstance(s.get('bias_sets'), list) and s['bias_sets']:
+                bias_txt = f"{len(s['bias_sets'])} sweep sets"
             if stype == 'wait':
                 secs = float(s.get('seconds', 0))
                 total_wait += secs * reps
@@ -3364,6 +3714,9 @@ class IVVISweeperImproved:
                                  'settle': float(self.ent_field_settle.get())}
             else:
                 step['gates'] = gates
+            if self._gui_sets_active():
+                step['bias_sets'] = [dict(x) for x in self._bias_sets]
+                step['set_wait'] = float(self.ent_set_wait.get())
         except ValueError:
             messagebox.showerror("Error", "GUI values are not all valid numbers")
             return
@@ -3559,6 +3912,14 @@ Step keys (all optional unless noted)
   mode            none | gate1 | gate2 | dual | movement | field
   sweep_type      "iv" or "vi"
   bias            { sp1, sp2, step, delay, compliance, nplc }
+  bias_sets       several sweeps at EVERY point, in order: a list of
+                  { label, sweep_type, sp1, sp2, step, delay, compliance,
+                  nplc }; missing keys come from "bias" / the GUI (a set
+                  of the other IV/VI type must give sp1, sp2, step and
+                  compliance). The label goes into the file name.
+                  Left out: the GUI's "Sweeps per point" box if ticked.
+                  [] = one sweep with the "bias" settings.
+  set_wait        seconds to wait between the sets at one point
   gates           { g1, g2 } each { start, end, step, compliance, nplc,
                    target }  ("target" = held-gate voltage in single-gate loops)
   field           { start, end, step, rate (T/min), settle (s) }  mode "field"
@@ -3740,6 +4101,27 @@ slowly; ABORT stops the current sweep and the whole sequence.
         st_cb.set(str(step.get('sweep_type', '')))
         st_cb.pack(side="left", padx=3)
 
+        # --- sweep sets (several sweeps at every point) ---
+        setsf = ttk.LabelFrame(
+            dlg, text="Sweep sets: several sweeps at every point "
+                      "(JSON list; blank = GUI box, [] = single sweep)",
+            padding=5)
+        setsf.pack(fill="x", padx=10, pady=4)
+        sets_txt = tk.Text(setsf, height=4, width=70, wrap="none",
+                           font=("Consolas", 9))
+        if 'bias_sets' in step:
+            sets_txt.insert("1.0", json.dumps(step['bias_sets']))
+        sets_txt.pack(fill="x")
+        srow = ttk.Frame(setsf)
+        srow.pack(fill="x", pady=(3, 0))
+
+        def copy_gui_sets():
+            sets_txt.delete("1.0", "end")
+            sets_txt.insert("1.0", json.dumps(self._bias_sets))
+        ttk.Button(srow, text="Copy the GUI's sets",
+                   command=copy_gui_sets).pack(side="left")
+        frow(srow, "   Wait between sets (s):", 'set_wait', width=6)
+
         # --- loop mode ---
         modef = ttk.LabelFrame(dlg, text="Loop mode", padding=5)
         modef.pack(fill="x", padx=10, pady=4)
@@ -3852,6 +4234,21 @@ slowly; ABORT stops the current sweep and the whole sequence.
                         bias[k] = v
                 if bias:
                     new['bias'] = bias
+                raw = sets_txt.get("1.0", "end").strip()
+                if raw:
+                    try:
+                        sets_val = json.loads(raw)
+                    except json.JSONDecodeError as e:
+                        status.config(text=f"Sweep sets: not valid JSON ({e})")
+                        return None
+                    if not isinstance(sets_val, list):
+                        status.config(text="Sweep sets must be a JSON list "
+                                           "[{...}, {...}] (or blank)")
+                        return None
+                    new['bias_sets'] = sets_val
+                sw_ = read_float('set_wait', None)
+                if sw_ is not None:
+                    new['set_wait'] = sw_
                 new['mode'] = mode_var.get()
                 if st_cb.get():
                     new['sweep_type'] = st_cb.get()
@@ -4183,6 +4580,148 @@ slowly; ABORT stops the current sweep and the whole sequence.
                 return
             time.sleep(delay)
 
+    def _sweep_and_save(self, p, pt):
+        """Run ONE bias sweep with the settings in p, read the gates /
+        fridge (temperature, field, angles) right after it, and write the
+        CSV (+ optional plot). Called once per sweep set at every point, so
+        every file carries its own readings."""
+        sweep_type = p['sweep_type']
+        mode = p['mode']
+        measured, sourced, times = self._run_single_bias_sweep(p)
+
+        # Magnetic field and cryostat temperature are independent
+        # slow readings (magnet ~0.5 s/serial query, temperature
+        # from the ICElog file): each is documented once, AFTER the
+        # sweep is over, only when its own toggle is checked, and
+        # stored as extra columns like the gate voltages.
+        field_val, temp_vals = None, None
+        if p.get('doc_field'):
+            # field mode: the MEASURED field, next to the programmed
+            # one (before, field loops recorded only the programmed)
+            field_val = self._document_field()
+        if p.get('doc_temp'):
+            temp_vals = self._document_temperature()
+
+        # single-gate loops: optionally read the held gate's ACTUAL
+        # voltage once per sweep (its programmed target is already
+        # recorded as a constant column)
+        readback_val = None
+        held_gi = {"gate1": 2, "gate2": 1}.get(mode)
+        if p.get('held_readback') and held_gi is not None:
+            ch = self.gates[held_gi - 1]
+            if ch.inst is None:
+                self.log(f"Note: Gate {held_gi} not connected — "
+                         "no readback column")
+            elif not ch.output_on():
+                # measuring with the output OFF would record a
+                # meaningless ~0 V / floating reading
+                self.log(f"Note: Gate {held_gi} output is OFF — "
+                         "no readback column")
+            else:
+                readback_val = ch.measure_voltage()
+                if readback_val is not None:
+                    self.log(f"Gate {held_gi} voltage: "
+                             f"{readback_val:.4f} V")
+                else:
+                    self.log(f"Note: Gate {held_gi} readback failed "
+                             "— no readback column")
+
+        # plain sweeps: document the manually-set gate voltages. The
+        # sweep never drives the gates — one true voltage measurement
+        # per recorded gate, post-sweep, only when connected + output
+        # on. The recorded value goes into Gate{n}Voltage(V).
+        gate_readings = {}
+        if mode == "none" and p.get('record_gates'):
+            for gi in p['record_gates']:
+                ch = self.gates[gi - 1]
+                if ch.inst is None:
+                    self.log(f"Note: Gate {gi} not connected — "
+                             "no voltage column")
+                elif not ch.output_on():
+                    # measuring with the output OFF would record a
+                    # meaningless ~0 V / floating reading
+                    self.log(f"Note: Gate {gi} output is OFF — "
+                             "no voltage column")
+                else:
+                    v = ch.measure_voltage()
+                    if v is None:
+                        self.log(f"Note: Gate {gi} voltage read "
+                                 "failed — no voltage column")
+                    else:
+                        gate_readings[gi] = v
+                        self.log(f"Gate {gi} voltage: {v:.4f} V")
+
+        # sequential file number within the save folder (pymeasure-style:
+        # IV_000, IV_001, ... continuing past existing files)
+        num = next_file_number(p['save_dir'], sweep_type)
+        vg1, vg2 = pt if mode != "field" else (None, None)
+        gate_str = ""
+        if vg1 is not None:
+            gate_str += f"_G1_{vg1:.3f}V"
+        if vg2 is not None:
+            gate_str += f"_G2_{vg2:.3f}V"
+        if mode == "field":
+            gate_str += f"_B_{pt:.3f}T"   # programmed loop field
+        elif field_val is not None:
+            gate_str += f"_B_{field_val:.3f}T"
+        if temp_vals is not None:
+            # fourth temperature = probe temp: one tag for the file name
+            gate_str += f"_T_{temp_vals[3]:.2f}K"
+        pfx = "".join(f"_{x}" for x in (p.get('prefix'), p.get('label'))
+                      if x)
+        if sweep_type == "iv":
+            name = f"IV_{num:03d}{pfx}{gate_str}_Sp1_{p['sp1']}mV_Sp2_{p['sp2']}mV"
+            header, x, y = "Voltage(V),Current(A),Time(s)", sourced, measured
+        else:
+            name = f"VI_{num:03d}{pfx}{gate_str}_Sp1_{p['sp1']}A_Sp2_{p['sp2']}A"
+            header, x, y = "Current(A),Voltage(V),Time(s)", sourced, measured
+
+        # gate voltages recorded as extra columns so each row is self-describing
+        cols = [x, y, times]
+        if vg1 is not None:
+            header += ",Gate1Voltage(V)"
+            cols.append(np.full(x.size, vg1))
+        if vg2 is not None:
+            header += ",Gate2Voltage(V)"
+            cols.append(np.full(x.size, vg2))
+        # plain sweeps: manually-set gate voltages (true measurement
+        # taken once, after the sweep)
+        if gate_readings.get(1) is not None:
+            header += ",Gate1Voltage(V)"
+            cols.append(np.full(x.size, gate_readings[1]))
+        if gate_readings.get(2) is not None:
+            header += ",Gate2Voltage(V)"
+            cols.append(np.full(x.size, gate_readings[2]))
+        # magnetic field + cryostat temperatures: one reading taken
+        # after the sweep finished (slow instruments), repeated on
+        # every row so each file is self-describing
+        if mode == "field":
+            # programmed loop field, plus the measured one when
+            # 'Record field each sweep' is ticked
+            header += ",field(T)"
+            cols.append(np.full(x.size, pt))
+            if field_val is not None:
+                header += ",field_measured(T)"
+                cols.append(np.full(x.size, field_val))
+        elif field_val is not None:
+            header += ",field(T)"
+            cols.append(np.full(x.size, field_val))
+        if temp_vals is not None:
+            for col_name, v in zip(TEMP_COLUMNS, temp_vals):
+                header += f",{col_name}"
+                cols.append(np.full(x.size, v))
+        if readback_val is not None:
+            header += f",Gate{held_gi}Readback(V)"
+            cols.append(np.full(x.size, readback_val))
+
+        csv_path = os.path.join(p['save_dir'], name + ".csv")
+        np.savetxt(csv_path, np.vstack(cols).T, delimiter=',', header=header)
+        self.log(f"Saved: {name}.csv")
+        # live end-of-sweep plot of the first two CSV columns
+        # (IV: Current vs Voltage; VI: Voltage vs Current)
+        if p.get('plot_after'):
+            self._show_sweep_plot(sweep_type, x, y, name)
+
     def _run_sweep_thread(self, p):
         try:
             sweep_type = p['sweep_type']
@@ -4195,16 +4734,22 @@ slowly; ABORT stops the current sweep and the whole sequence.
             involved = [gi for gi in (1, 2)
                         if any(pt[gi - 1] is not None for pt in points)]
 
+            n_sets = len(p.get('bias_sets') or [{}])
+            cnt = (f"{len(seq)} bias sweeps" if n_sets == 1 else
+                   f"{len(seq)} points x {n_sets} sweep sets = "
+                   f"{len(seq) * n_sets} bias sweeps")
             if mode == "field":
-                self.log(f"Field loop: {len(seq)} bias sweeps, "
+                self.log(f"Field loop: {cnt}, "
                          f"{seq[0]:.3f} T -> {seq[-1]:.3f} T at "
                          f"{p['field_rate']:g} T/min"
                          + (" (programmed and measured field recorded)"
                             if p.get('doc_field') else ""))
             elif gate_loop:
-                self.log(f"Gate loop mode '{mode}': {len(points)} bias sweeps")
+                self.log(f"Gate loop mode '{mode}': {cnt}")
             elif involved:
                 self.log("Single sweep with gate target(s) applied")
+            if not gate_loop and mode != "field" and n_sets > 1:
+                self.log(f"{n_sets} sweep sets")
             if involved:
                 # configure every involved gate, then ramp slowly to the first point
                 for gi in involved:
@@ -4287,139 +4832,24 @@ slowly; ABORT stops the current sweep and the whole sequence.
                 else:
                     self._progress("Running sweep...")
 
-                measured, sourced, times = self._run_single_bias_sweep(p)
-
-                # Magnetic field and cryostat temperature are independent
-                # slow readings (magnet ~0.5 s/serial query, temperature
-                # from the ICElog file): each is documented once, AFTER the
-                # sweep is over, only when its own toggle is checked, and
-                # stored as extra columns like the gate voltages.
-                field_val, temp_vals = None, None
-                if p.get('doc_field'):
-                    # field mode: the MEASURED field, next to the programmed
-                    # one (before, field loops recorded only the programmed)
-                    field_val = self._document_field()
-                if p.get('doc_temp'):
-                    temp_vals = self._document_temperature()
-
-                # single-gate loops: optionally read the held gate's ACTUAL
-                # voltage once per sweep (its programmed target is already
-                # recorded as a constant column)
-                readback_val = None
-                held_gi = {"gate1": 2, "gate2": 1}.get(mode)
-                if p.get('held_readback') and held_gi is not None:
-                    ch = self.gates[held_gi - 1]
-                    if ch.inst is None:
-                        self.log(f"Note: Gate {held_gi} not connected — "
-                                 "no readback column")
-                    elif not ch.output_on():
-                        # measuring with the output OFF would record a
-                        # meaningless ~0 V / floating reading
-                        self.log(f"Note: Gate {held_gi} output is OFF — "
-                                 "no readback column")
-                    else:
-                        readback_val = ch.measure_voltage()
-                        if readback_val is not None:
-                            self.log(f"Gate {held_gi} voltage: "
-                                     f"{readback_val:.4f} V")
-                        else:
-                            self.log(f"Note: Gate {held_gi} readback failed "
-                                     "— no readback column")
-
-                # plain sweeps: document the manually-set gate voltages. The
-                # sweep never drives the gates — one true voltage measurement
-                # per recorded gate, post-sweep, only when connected + output
-                # on. The recorded value goes into Gate{n}Voltage(V).
-                gate_readings = {}
-                if mode == "none" and p.get('record_gates'):
-                    for gi in p['record_gates']:
-                        ch = self.gates[gi - 1]
-                        if ch.inst is None:
-                            self.log(f"Note: Gate {gi} not connected — "
-                                     "no voltage column")
-                        elif not ch.output_on():
-                            # measuring with the output OFF would record a
-                            # meaningless ~0 V / floating reading
-                            self.log(f"Note: Gate {gi} output is OFF — "
-                                     "no voltage column")
-                        else:
-                            v = ch.measure_voltage()
-                            if v is None:
-                                self.log(f"Note: Gate {gi} voltage read "
-                                         "failed — no voltage column")
-                            else:
-                                gate_readings[gi] = v
-                                self.log(f"Gate {gi} voltage: {v:.4f} V")
-
-                # sequential file number within the save folder (pymeasure-style:
-                # IV_000, IV_001, ... continuing past existing files)
-                num = next_file_number(p['save_dir'], sweep_type)
-                vg1, vg2 = pt if mode != "field" else (None, None)
-                gate_str = ""
-                if vg1 is not None:
-                    gate_str += f"_G1_{vg1:.3f}V"
-                if vg2 is not None:
-                    gate_str += f"_G2_{vg2:.3f}V"
-                if mode == "field":
-                    gate_str += f"_B_{pt:.3f}T"   # programmed loop field
-                elif field_val is not None:
-                    gate_str += f"_B_{field_val:.3f}T"
-                if temp_vals is not None:
-                    # fourth temperature = probe temp: one tag for the file name
-                    gate_str += f"_T_{temp_vals[3]:.2f}K"
-                pfx = f"_{p['prefix']}" if p.get('prefix') else ""
-                if sweep_type == "iv":
-                    name = f"IV_{num:03d}{pfx}{gate_str}_Sp1_{p['sp1']}mV_Sp2_{p['sp2']}mV"
-                    header, x, y = "Voltage(V),Current(A),Time(s)", sourced, measured
-                else:
-                    name = f"VI_{num:03d}{pfx}{gate_str}_Sp1_{p['sp1']}A_Sp2_{p['sp2']}A"
-                    header, x, y = "Current(A),Voltage(V),Time(s)", sourced, measured
-
-                # gate voltages recorded as extra columns so each row is self-describing
-                cols = [x, y, times]
-                if vg1 is not None:
-                    header += ",Gate1Voltage(V)"
-                    cols.append(np.full(x.size, vg1))
-                if vg2 is not None:
-                    header += ",Gate2Voltage(V)"
-                    cols.append(np.full(x.size, vg2))
-                # plain sweeps: manually-set gate voltages (true measurement
-                # taken once, after the sweep)
-                if gate_readings.get(1) is not None:
-                    header += ",Gate1Voltage(V)"
-                    cols.append(np.full(x.size, gate_readings[1]))
-                if gate_readings.get(2) is not None:
-                    header += ",Gate2Voltage(V)"
-                    cols.append(np.full(x.size, gate_readings[2]))
-                # magnetic field + cryostat temperatures: one reading taken
-                # after the sweep finished (slow instruments), repeated on
-                # every row so each file is self-describing
-                if mode == "field":
-                    # programmed loop field, plus the measured one when
-                    # 'Record field each sweep' is ticked
-                    header += ",field(T)"
-                    cols.append(np.full(x.size, pt))
-                    if field_val is not None:
-                        header += ",field_measured(T)"
-                        cols.append(np.full(x.size, field_val))
-                elif field_val is not None:
-                    header += ",field(T)"
-                    cols.append(np.full(x.size, field_val))
-                if temp_vals is not None:
-                    for col_name, v in zip(TEMP_COLUMNS, temp_vals):
-                        header += f",{col_name}"
-                        cols.append(np.full(x.size, v))
-                if readback_val is not None:
-                    header += f",Gate{held_gi}Readback(V)"
-                    cols.append(np.full(x.size, readback_val))
-
-                csv_path = os.path.join(p['save_dir'], name + ".csv")
-                np.savetxt(csv_path, np.vstack(cols).T, delimiter=',', header=header)
-                self.log(f"Saved: {name}.csv")
-                # live end-of-sweep plot of the first two CSV columns
-                # (IV: Current vs Voltage; VI: Voltage vs Current)
-                if p.get('plot_after'):
-                    self._show_sweep_plot(sweep_type, x, y, name)
+                bias_sets = p.get('bias_sets') or [{}]
+                for si, bset in enumerate(bias_sets):
+                    if si > 0:
+                        if self.stop_event.is_set():
+                            break
+                        if p.get('set_wait', 0) > 0:
+                            self.log(f"Waiting {p['set_wait']:g} s before the "
+                                     "next sweep set ...")
+                            if self.stop_event.wait(p['set_wait']):
+                                break
+                    q = dict(p)
+                    q.update(bset)
+                    if len(bias_sets) > 1:
+                        lbl = f" '{bset['label']}'" if bset.get('label') else ""
+                        self.log(f"Sweep set {si + 1}/{len(bias_sets)}{lbl}")
+                        self._progress(f"Point {i + 1}/{len(seq)}, "
+                                       f"set {si + 1}/{len(bias_sets)}")
+                    self._sweep_and_save(q, pt)
 
             # After a loop, gates (0 V) and field (0 T) are returned to zero
             # ONLY when the user checked the matching 'Return ... to 0' box
