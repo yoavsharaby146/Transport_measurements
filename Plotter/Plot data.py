@@ -3227,15 +3227,20 @@ class InteractivePlotter:
         af.pack(fill='x', pady=2)
         auto_source = tk.StringVar(value="Folder name")
         pat_var = tk.StringVar()
+        name_var = tk.StringVar()  # optional group-name template, {} = matched text
         ttk.Label(af, text="Auto-assign:").pack(side='left')
         ttk.Combobox(af, textvariable=auto_source,
                      values=["Folder name", "Filename", "Column"],
                      state='readonly', width=11).pack(side='left', padx=4)
         ttk.Entry(af, textvariable=pat_var, width=20).pack(side='left', padx=4)
+        ttk.Label(af, text="Name:").pack(side='left')
+        ttk.Entry(af, textvariable=name_var, width=18).pack(side='left', padx=4)
         ttk.Button(af, text="⚡ Auto-Assign", command=lambda: auto_assign()).pack(side='left', padx=4)
         ttk.Label(top, text="Group = the source text (folder / file stem / column) of each series. "
                             "Blank pattern = use the whole text; with a regex, the 1st capture group "
                             "of it becomes the group (e.g. angle_(\\d+) on folder 'angle_30' -> '30'). "
+                            "Name (optional): template for the group name, {} = the matched text, "
+                            "LaTeX allowed (e.g. $\\varphi = {}^\\circ$ -> φ = 30°). "
                             "You can still edit any group afterwards.",
                   font=('Arial', 8, 'italic'), foreground='gray', wraplength=560,
                   justify='left').pack(anchor='w', pady=(0, 2))
@@ -3336,6 +3341,12 @@ class InteractivePlotter:
         def auto_assign():
             pat = pat_var.get().strip()
             source = auto_source.get()
+            template = name_var.get().strip()
+            if template and "{}" not in template:
+                messagebox.showerror("Bad Name",
+                                     "The Name template needs {} where the matched text goes,\n"
+                                     "e.g.  $\\varphi = {}^\\circ$", parent=d)
+                return
             try:
                 rx = re.compile(pat) if pat else None
             except re.error as e:
@@ -3358,6 +3369,7 @@ class InteractivePlotter:
                 return yc
 
             matched = 0
+            new_groups = {}  # new group name -> matched text (for ordering)
             for key in pairs:
                 s = _source_text(key)
                 if not s:
@@ -3370,10 +3382,25 @@ class InteractivePlotter:
                 else:
                     gname = s.strip()
                 if gname:
+                    raw = gname
+                    if template:
+                        # str.replace, not .format: LaTeX braces like ^{\circ} stay intact
+                        gname = template.replace("{}", raw)
                     self.series_groups[key] = gname
-                    if gname not in self.group_order:
-                        self.group_order.append(gname)
+                    if gname not in self.group_order and gname not in new_groups:
+                        new_groups[gname] = raw
                     matched += 1
+            # New groups in numeric order when the matched texts are numbers
+            # (angles, voltages...: -10, 0, 9, 21 ...), otherwise as found.
+            def _num(t):
+                try:
+                    return float(re.sub(r'[^0-9eE.+-]', '', t))
+                except ValueError:
+                    return None
+            names = list(new_groups)
+            if names and all(_num(new_groups[g]) is not None for g in names):
+                names.sort(key=lambda g: _num(new_groups[g]))
+            self.group_order.extend(names)
             build_rows()
             self.update_plot()
             messagebox.showinfo("Auto-Assign",

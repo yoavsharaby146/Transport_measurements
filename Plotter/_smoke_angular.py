@@ -2,7 +2,7 @@ import sys
 import importlib.util
 
 spec = importlib.util.spec_from_file_location(
-    "angular_polar", r"C:\Users\Yoav\VScode\QLMG research\Plotter\angular polar.py")
+    "polar_plots", r"C:\Users\Yoav\VScode\QLMG research\Plotter\polar plots.py")
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
@@ -11,7 +11,7 @@ import polars as pl
 
 root = tk.Tk()
 root.withdraw()
-app = mod.AngularPolarPlotter(root)
+app = mod.PolarPlots(root)
 
 # fake files: one CSV per angle
 for ang, base in [(0, 1.0), (90, 2.0), (180, 3.0)]:

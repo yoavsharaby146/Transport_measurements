@@ -1,5 +1,7 @@
 # ==================== IMPORTS ====================
+import io
 import os
+import sys
 import json
 from datetime import datetime
 
@@ -46,6 +48,47 @@ POLAR_MARKERS = ["None", "o", "s", "^", "D", "x", "+", "*"]
 PLOT_MODES = ["2D Polar", "3D Sphere"]
 SPHERE_PHI_CONVENTION = ["Elevation (-90 to 90, 0=equator)", "Inclination (0 to 180, 0=north pole)"]
 SPHERE_TRACE_STYLE = ["Line", "Scatter", "Line + Markers"]
+
+
+def read_text(filepath):
+    """Text of a CSV file. Files that are not UTF-8 (e.g. a degree or micro sign
+    saved by Windows software) are read with the Windows encoding."""
+    with open(filepath, 'rb') as f:
+        raw = f.read()
+    if raw[:2] in (b'\xff\xfe', b'\xfe\xff'):
+        return raw.decode('utf-16')
+    try:
+        return raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return raw.decode('cp1252', errors='replace')
+
+
+def data_lines(text):
+    """Header line + data lines, without the lines above the header (metadata)
+    and below the data (footer). Leaving the footer in would turn the whole
+    first column into text."""
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines[:50]) if 'time(s)' in line.lower()), 0)
+    if not lines:
+        return []
+    n_cols = len(lines[start].split(','))
+    end = len(lines)
+    while end > start + 1:
+        line = lines[end - 1].strip()
+        if line and not line.startswith((';', '#')) and len(line.split(',')) >= n_cols:
+            break
+        end -= 1
+    return lines[start:end]
+
+
+def theta_tick_degrees(step, t_min=None, t_max=None):
+    """Angular tick positions: the full circle, or only inside the theta window
+    (a window of -90..90 needs ticks at -90, -60 ..., not at 270, 300 ...)."""
+    if t_min is None or t_max is None:
+        return np.arange(0, 360, step)
+    ticks = np.arange(np.ceil(t_min / step - 1e-9) * step, t_max + step * 1e-6, step)
+    # full turn: first and last tick are the same direction
+    return ticks[:-1] if ticks.size > 1 and ticks[-1] - ticks[0] >= 360 - 1e-9 else ticks
 
 
 class PolarPlotter:
@@ -256,6 +299,11 @@ class PolarPlotter:
         ttk.Button(ds_btn_frame, text="Dataset Manager", command=self.open_dataset_window, width=16).pack(side='left', padx=2)
         row += 1
 
+        self.status_label = ttk.Label(control_frame, text="", foreground='#b00000', font=('Arial', 8),
+                                      wraplength=360, justify='left')
+        self.status_label.grid(row=row, column=0, columnspan=4, sticky='w')
+        row += 1
+
         cache_frame = ttk.Frame(control_frame)
         cache_frame.grid(row=row, column=0, columnspan=4, sticky='ew', pady=5)
         ttk.Button(cache_frame, text="Save Session", command=self.save_session).pack(side='left', expand=True, fill='x', padx=2)
@@ -436,6 +484,7 @@ class PolarPlotter:
         self.fig = Figure(figsize=(9, 7), dpi=100)
         self.ax = self.fig.add_subplot(111, projection='polar')
         self.canvas = FigureCanvasTkAgg(self.fig, master=plot_frame)
+        self.canvas.mpl_connect('button_release_event', self._keep_sphere_view)
         self.canvas.draw()
         toolbar = NavigationToolbar2Tk(self.canvas, plot_frame)
         toolbar.update()
@@ -445,6 +494,13 @@ class PolarPlotter:
         self.canvas.draw()
 
         self.on_plot_mode_change(None)
+
+    def _keep_sphere_view(self, event):
+        """After rotating the sphere with the mouse, store the new view in the
+        Elevation / Azimuth fields, so the next redraw (and a session) keeps it."""
+        if self.ax.name == '3d':
+            self.v_sphere_elev.set(f"{self.ax.elev:.1f}")
+            self.v_sphere_azim.set(f"{self.ax.azim:.1f}")
 
     def on_plot_mode_change(self, event):
         """Show/hide the axis-selector and settings rows for the active plot mode."""
@@ -483,29 +539,9 @@ class PolarPlotter:
     # ---------------------------------------------------------------
 
     def _load_csv(self, filepath):
-        with open(filepath, 'r', encoding='utf-8') as f:
-            lines = f.readlines()
-        header_line = 0
-        for i, line in enumerate(lines[:50]):
-            if 'time(s)' in line.lower():
-                header_line = i
-                break
-        skip_footer = 0
-        header_cols = len(lines[header_line].split(','))
-        for i in range(len(lines) - 1, header_line, -1):
-            line = lines[i].strip()
-            if not line:
-                skip_footer += 1; continue
-            if line.startswith(';') or line.startswith('#'):
-                skip_footer += 1; continue
-            if len(line.split(',')) != header_cols:
-                skip_footer += 1; continue
-            break
-        if skip_footer > 0:
-            return pl.read_csv(filepath, skip_rows=header_line,
-                                n_rows=len(lines) - header_line - skip_footer,
-                                truncate_ragged_lines=True, ignore_errors=True)
-        return pl.read_csv(filepath, skip_rows=header_line, truncate_ragged_lines=True, ignore_errors=True)
+        lines = data_lines(read_text(filepath))
+        return pl.read_csv(io.BytesIO("\n".join(lines).encode('utf-8')), infer_schema_length=10000,
+                           truncate_ragged_lines=True, ignore_errors=True)
 
     def _load_excel(self, filepath):
         try:
@@ -523,7 +559,7 @@ class PolarPlotter:
                        ("All files", "*.*")])
         if not filepaths:
             return
-        errors = []
+        errors, new_keys = [], []
         for filepath in filepaths:
             try:
                 ext = os.path.splitext(filepath)[1].lower()
@@ -538,11 +574,12 @@ class PolarPlotter:
                         key = f"{filename} ({parent_folder}_{counter})"
                         counter += 1
                 self.datasets[key] = df
+                new_keys.append(key)
             except Exception as e:
                 errors.append(f"{os.path.basename(filepath)}: {e}")
         if errors:
             messagebox.showerror("Load Errors", "Errors loading files:\n\n" + "\n".join(errors))
-        self.refresh_dataset_list(new_load=True)
+        self.refresh_dataset_list(select=new_keys)
 
     def unload_files(self):
         sel = self.dataset_listbox.curselection()
@@ -552,18 +589,21 @@ class PolarPlotter:
         for k in keys:
             if k in self.datasets:
                 del self.datasets[k]
-        self.refresh_dataset_list(new_load=False)
-        self.update_plot()
+        self.refresh_dataset_list()
 
-    def refresh_dataset_list(self, new_load=False):
+    def refresh_dataset_list(self, select=()):
+        """Rebuild the file list. Files that were selected stay selected, and
+        the ones named in `select` (newly loaded) are added to the selection."""
+        select = {self.dataset_listbox.get(i) for i in self.dataset_listbox.curselection()} | set(select)
         self.dataset_listbox.delete(0, tk.END)
         keys = list(self.datasets.keys())
         for k in keys:
             self.dataset_listbox.insert(tk.END, k)
+            if k in select:
+                self.dataset_listbox.selection_set(tk.END)
+        self.refresh_dataset_window_list()
         self.axis_ref_combo['values'] = keys
         if keys:
-            if new_load and not self.dataset_listbox.curselection():
-                self.dataset_listbox.selection_set(0)
             if self.axis_ref_combo.get() not in keys:
                 self.axis_ref_combo.current(0)
             self.populate_column_selectors(None)
@@ -573,9 +613,7 @@ class PolarPlotter:
             self.polar_r_combo.set('')
             self.polar_phi_combo.set('')
             self.polar_sphere_r_combo.set('')
-            self.fig.clear()
-            self.ax = self.fig.add_subplot(111, projection='polar')
-            self.canvas.draw()
+            self._draw_empty('Load data file to begin')
 
     def populate_column_selectors(self, event):
         key = self.axis_ref_combo.get()
@@ -973,11 +1011,28 @@ class PolarPlotter:
     # MAIN PLOTTING LOGIC
     # ---------------------------------------------------------------
 
+    def _draw_empty(self, message):
+        """Empty plot, so a curve of an unloaded / unselected file can't stay on screen."""
+        self.status_label.config(text="")
+        self.fig.clear()
+        self.ax = self.fig.add_subplot(111, projection='polar')
+        self.ax.text(0, 0, message, ha='center', va='center', fontsize=14, color='gray')
+        self.canvas.draw()
+
+    def _show_skipped(self, skipped):
+        """Red text under the file list: selected files that are not in the plot."""
+        lines = [f"  {fk}: {why}" for fk, why in skipped[:4]]
+        if len(skipped) > 4:
+            lines.append(f"  ... and {len(skipped) - 4} more")
+        self.status_label.config(text="\n".join(["Not plotted:"] + lines) if skipped else "")
+
     def update_plot(self):
+        if not self.datasets:
+            return
         sel_ds = self.get_selected_datasets()
         theta_col = self.polar_theta_combo.get()
         if not sel_ds or not theta_col:
-            return
+            return self._draw_empty('Select a file to plot')
 
         self.fig.clear()
 
@@ -1005,6 +1060,16 @@ class PolarPlotter:
         except Exception as e:
             print(f"Error plotting: {e}")
             messagebox.showerror("Plot Error", str(e))
+
+    @staticmethod
+    def _why_not_plottable(df, columns):
+        """Reason why a file can't be plotted with these columns, '' if it can."""
+        for c in columns:
+            if c not in df.columns:
+                return f"no column '{c}'"
+            if not df[c].dtype.is_numeric():
+                return f"column '{c}' is not numeric"
+        return ""
 
     # --- 2D POLAR ------------------------------------------------
 
@@ -1039,9 +1104,11 @@ class PolarPlotter:
         marker = self.v_polar_marker.get()
         marker = None if marker == "None" else marker
 
-        lines, labels = [], []
+        lines, labels, skipped = [], [], []
         for c_idx, (fk, df) in enumerate(sel_ds):
-            if theta_col not in df.columns or r_col not in df.columns:
+            why = self._why_not_plottable(df, (theta_col, r_col))
+            if why:
+                skipped.append((fk, why))
                 continue
             theta_raw = df[theta_col].to_numpy() / theta_f
             r_plot = df[r_col].to_numpy() / r_f
@@ -1066,6 +1133,7 @@ class PolarPlotter:
                 self.ax.fill(theta_plot, r_plot, color=c, alpha=fill_alpha)
             lines.append(ln)
             labels.append(lbl)
+        self._show_skipped(skipped)
 
         self.ax.set_facecolor(self.plot_bg_color)
         self.ax.set_title(self.v_title.get(), fontsize=t_sz, fontweight='bold', fontname=font,
@@ -1074,18 +1142,6 @@ class PolarPlotter:
         tick_pad = val(self.v_tick_pad, 5)
         self.ax.tick_params(axis='x', labelsize=tick_sz, colors=self.tick_color, pad=tick_pad)
         self.ax.tick_params(axis='y', labelsize=tick_sz, colors=self.tick_color, pad=tick_pad)
-
-        # --- Theta tick control ---
-        if not self.show_theta_ticks.get():
-            self.ax.set_xticklabels([])
-        else:
-            theta_step = val(self.v_theta_tick_step)
-            if theta_step and theta_step > 0:
-                n_ticks = max(int(round(360.0 / theta_step)), 1)
-                theta_ticks = np.linspace(0, 2 * np.pi, n_ticks, endpoint=False)
-                self.ax.set_xticks(theta_ticks)
-                if unit == "Degrees":
-                    self.ax.set_xticklabels([f"{np.rad2deg(t):g}°" for t in theta_ticks])
 
         r_label = self.v_r_label.get().strip() or r_col
         self.ax.set_rlabel_position(135)
@@ -1123,8 +1179,21 @@ class PolarPlotter:
                 self.ax.set_thetamin(th_min_raw)
                 self.ax.set_thetamax(th_max_raw)
             else:
-                self.ax.set_thetamin(np.rad2deg(th_min_raw))
-                self.ax.set_thetamax(np.rad2deg(th_max_raw))
+                th_min_raw, th_max_raw = np.rad2deg(th_min_raw), np.rad2deg(th_max_raw)
+                self.ax.set_thetamin(th_min_raw)
+                self.ax.set_thetamax(th_max_raw)
+        else:
+            th_min_raw = th_max_raw = None
+
+        # --- Theta tick control (after the window, so ticks can follow it) ---
+        theta_step = val(self.v_theta_tick_step)
+        if theta_step and theta_step >= 1:  # below 1 degree: too many labels to read
+            theta_ticks = theta_tick_degrees(theta_step, th_min_raw, th_max_raw)
+            self.ax.set_xticks(np.deg2rad(theta_ticks))
+            if unit == "Degrees":
+                self.ax.set_xticklabels([f"{t:g}°" for t in theta_ticks])
+        if not self.show_theta_ticks.get():
+            self.ax.set_xticklabels([])
 
         if self.show_grid.get():
             self.ax.grid(True, color=self.polar_gridline_color, alpha=0.4)
@@ -1161,18 +1230,6 @@ class PolarPlotter:
 
         self.ax = self.fig.add_subplot(111, projection='3d')
 
-        # --- Reference sphere wireframe ---
-        if self.v_sphere_show_wireframe.get():
-            ref_r = fixed_r if not use_r_col else 1.0
-            u = np.linspace(0, 2 * np.pi, 40)
-            v = np.linspace(0, np.pi, 24)
-            xs = ref_r * np.outer(np.cos(u), np.sin(v))
-            ys = ref_r * np.outer(np.sin(u), np.sin(v))
-            zs = ref_r * np.outer(np.ones_like(u), np.cos(v))
-            wf_alpha = val(self.v_sphere_wireframe_alpha, 0.15)
-            self.ax.plot_wireframe(xs, ys, zs, color=self.sphere_wireframe_color,
-                                    linewidth=0.5, alpha=wf_alpha, rstride=2, cstride=2)
-
         l_txt = self.v_legend.get().strip()
         cust_legs = [l.strip() for l in l_txt.split(',')] if l_txt else []
 
@@ -1188,11 +1245,12 @@ class PolarPlotter:
         marker = self.v_polar_marker.get()
         marker = None if marker == "None" else marker
 
-        lines, labels = [], []
+        lines, labels, skipped = [], [], []
+        largest_r = 0.0
         for c_idx, (fk, df) in enumerate(sel_ds):
-            if theta_col not in df.columns or phi_col not in df.columns:
-                continue
-            if use_r_col and (not r_col or r_col not in df.columns):
+            why = self._why_not_plottable(df, (theta_col, phi_col) + ((r_col,) if use_r_col else ()))
+            if why:
+                skipped.append((fk, why))
                 continue
 
             theta_raw = df[theta_col].to_numpy() / theta_f
@@ -1209,6 +1267,10 @@ class PolarPlotter:
                 inclination = np.deg2rad(phi_raw) if unit == "Degrees" else phi_raw
 
             r_plot = (df[r_col].to_numpy() / r_f) if use_r_col else np.full_like(theta_raw, fixed_r, dtype=float)
+
+            finite_r = np.abs(r_plot[np.isfinite(r_plot)])
+            if finite_r.size:
+                largest_r = max(largest_r, float(finite_r.max()))
 
             x = r_plot * np.sin(inclination) * np.cos(theta_rad)
             y = r_plot * np.sin(inclination) * np.sin(theta_rad)
@@ -1237,6 +1299,19 @@ class PolarPlotter:
                 ln, = self.ax.plot(x, y, z, label=lbl, color=c, linewidth=w, linestyle=ls)
             lines.append(ln)
             labels.append(lbl)
+        self._show_skipped(skipped)
+
+        # --- Reference sphere wireframe (with an R column: as large as the data) ---
+        if self.v_sphere_show_wireframe.get():
+            ref_r = (largest_r or 1.0) if use_r_col else fixed_r
+            u = np.linspace(0, 2 * np.pi, 40)
+            v = np.linspace(0, np.pi, 24)
+            xs = ref_r * np.outer(np.cos(u), np.sin(v))
+            ys = ref_r * np.outer(np.sin(u), np.sin(v))
+            zs = ref_r * np.outer(np.ones_like(u), np.cos(v))
+            wf_alpha = val(self.v_sphere_wireframe_alpha, 0.15)
+            self.ax.plot_wireframe(xs, ys, zs, color=self.sphere_wireframe_color,
+                                    linewidth=0.5, alpha=wf_alpha, rstride=2, cstride=2)
 
         self.ax.set_facecolor(self.plot_bg_color)
         self.ax.set_title(self.v_title.get(), fontsize=t_sz, fontweight='bold', fontname=font,
@@ -1248,10 +1323,14 @@ class PolarPlotter:
         self.ax.set_zlabel("Z", fontsize=max(l_sz - 2, 8), color=self.rlabel_color)
 
         if self.v_sphere_equal_aspect.get():
-            try:
-                self.ax.set_box_aspect((1, 1, 1))
-            except Exception:
-                pass
+            # a cube-shaped box alone is not enough: x, y and z also need equally
+            # long ranges, or a sphere is drawn stretched
+            limits = np.array([self.ax.get_xlim(), self.ax.get_ylim(), self.ax.get_zlim()])
+            centers, half = limits.mean(axis=1), np.ptp(limits, axis=1).max() / 2
+            self.ax.set_xlim(centers[0] - half, centers[0] + half)
+            self.ax.set_ylim(centers[1] - half, centers[1] + half)
+            self.ax.set_zlim(centers[2] - half, centers[2] + half)
+            self.ax.set_box_aspect((1, 1, 1))
 
         elev = val(self.v_sphere_elev, 20)
         azim = val(self.v_sphere_azim, -60)
@@ -1286,6 +1365,12 @@ class PolarPlotter:
     # ---------------------------------------------------------------
     # SESSION SAVE / LOAD
     # ---------------------------------------------------------------
+
+    # colors, fonts and legend layout (stored under "appearance")
+    _APPEARANCE_VARS = ["v_font_fam", "v_t_size", "v_l_size", "v_leg_size", "v_tick_size",
+                        "legend_columns", "legend_draggable"]
+    _APPEARANCE_COLORS = ["title_color", "rlabel_color", "tick_color", "plot_bg_color", "fig_bg_color",
+                          "legend_fill_color", "legend_frame_color", "polar_gridline_color"]
 
     def save_session(self):
         if not self.datasets:
@@ -1346,6 +1431,11 @@ class PolarPlotter:
                 "elev": self.v_sphere_elev.get(), "azim": self.v_sphere_azim.get(),
                 "equal_aspect": self.v_sphere_equal_aspect.get(),
             }
+            session_data["appearance"] = {
+                **{n: getattr(self, n).get() for n in self._APPEARANCE_VARS},
+                **{n: getattr(self, n) for n in self._APPEARANCE_COLORS},
+            }
+            session_data["selected"] = [fk for fk, _ in self.get_selected_datasets()]
             with open(filepath, 'w', encoding='utf-8') as f:
                 json.dump(session_data, f, indent=2)
             messagebox.showinfo("Session Saved", f"Saved {len(self.datasets)} dataset(s) to:\n{filepath}")
@@ -1426,8 +1516,17 @@ class PolarPlotter:
                 self.v_sphere_azim.set(ss.get("azim", "-60"))
                 self.v_sphere_equal_aspect.set(ss.get("equal_aspect", True))
 
-            self.refresh_dataset_list(new_load=True)
-            self.dataset_listbox.selection_set(0, tk.END)
+            # missing in sessions saved by older versions: keep the current look
+            look = session_data.get("appearance", {})
+            for n in self._APPEARANCE_VARS:
+                if n in look:
+                    getattr(self, n).set(look[n])
+            for n in self._APPEARANCE_COLORS:
+                if look.get(n):
+                    setattr(self, n, look[n])
+
+            self.dataset_listbox.selection_clear(0, tk.END)
+            self.refresh_dataset_list(select=session_data.get("selected", list(self.datasets)))
 
             axsel = session_data.get("axis_selections", {})
             if axsel:
@@ -1450,7 +1549,21 @@ class PolarPlotter:
             messagebox.showerror("Load Error", f"Failed to load session:\n{e}")
 
 
+def self_check():
+    footer = "Instrument: X\ntime(s),a\n0,1\n1,2\n# end\nsummary\n\n"
+    assert data_lines(footer) == ["time(s),a", "0,1", "1,2"]
+    assert data_lines("angle,R\n0,1\n1,2") == ["angle,R", "0,1", "1,2"]
+    assert data_lines("angle,R\n0,1,\n1,2,\n") == ["angle,R", "0,1,", "1,2,"]  # trailing commas are data
+    assert list(theta_tick_degrees(50)) == [0, 50, 100, 150, 200, 250, 300, 350]
+    assert list(theta_tick_degrees(30, -90, 90)) == [-90, -60, -30, 0, 30, 60, 90]
+    assert list(theta_tick_degrees(90, 0, 360)) == [0, 90, 180, 270]
+    print("new polar plotter self-check OK")
+
+
 if __name__ == "__main__":
+    if "--self-check" in sys.argv:
+        self_check()
+        sys.exit(0)
     root = tk.Tk()
     app = PolarPlotter(root)
     root.mainloop()
